@@ -98,12 +98,12 @@ fn main() {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     match Cli::parse().command {
         Command::Plan { spec } => {
-            let spec = load_spec(&spec)?;
+            let spec = droidloom_supervisor::external_runtime::resolve(&load_spec(&spec)?)?;
             let plan = build_linux_plan(&spec)?;
             println!("{}", serde_json::to_string_pretty(&plan)?);
         }
         Command::DevelopmentValidate { spec } => {
-            let spec = load_spec(&spec)?;
+            let spec = droidloom_supervisor::external_runtime::resolve(&load_spec(&spec)?)?;
             validate_development_inputs(&spec)?;
             println!("development boot inputs are valid");
         }

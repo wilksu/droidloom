@@ -217,6 +217,11 @@ enum Command {
         #[arg(long)]
         package: Option<String>,
     },
+    /// Manage external user-space runtime components in `~/.local/share/droidloom`.
+    Runtime {
+        #[command(subcommand)]
+        action: droidloom_supervisor::runtime_manager::RuntimeCommand,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -263,6 +268,10 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if let Command::Runtime { action } = &cli.command {
+        droidloom_supervisor::runtime_manager::execute(action, cli.json)?;
+        return Ok(());
+    }
     if let Command::Gpu { choice } = &cli.command {
         return gpu(choice.as_ref());
     }
@@ -350,7 +359,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Command::Backup { .. } | Command::Restore { .. } => {
                 unreachable!("handled with the archive's file descriptor")
             }
-            Command::Gpu { .. } | Command::Isolation { .. } | Command::Contacts { .. } | Command::ResetData => unreachable!("handled by package setup"),
+            Command::Gpu { .. }
+            | Command::Isolation { .. }
+            | Command::Contacts { .. }
+            | Command::ResetData
+            | Command::Runtime { .. } => unreachable!("handled before daemon RPC"),
             Command::Update { clean, build_only } => {
                 if PathBuf::from("/usr/share/droidloom/package.json").is_file() {
                     return Err("Droidloom came as a package; your package manager updates it.".into());

@@ -225,7 +225,8 @@ int dl_pw_open(uint32_t direction, uint32_t rate, uint32_t channels, uint32_t by
 }
 
 // PipeWire 1.0 to 1.2 (Ubuntu 24.04) cannot take a dequeued buffer back.
-#pragma weak pw_stream_return_buffer
+int pw_stream_return_buffer(struct pw_stream *stream, struct pw_buffer *buffer)
+    __attribute__((weak));
 
 // Give back a buffer nobody will hear or read.
 static int return_buffer(struct dl_pw *p, struct pw_buffer *b) {

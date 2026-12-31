@@ -5,6 +5,7 @@ mod distros;
 mod gapps;
 mod runner;
 mod shipping;
+mod split;
 mod teto;
 mod validation;
 use clap::{Parser, Subcommand};
@@ -77,6 +78,16 @@ enum Action {
         /// Write built packages into this directory instead of dist/arch/...
         #[arg(long)]
         destination: Option<PathBuf>,
+    },
+    /// Build split Bazzite / immutable-OS host shim RPM and user-space client archive.
+    BuildSplit {
+        #[arg(long)]
+        source: Option<PathBuf>,
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Output directory for `droidloom-host-shim-*.rpm` and `droidloom-client-*.tar.zst`.
+        #[arg(long, default_value = "dist/split")]
+        output: PathBuf,
     },
     /// Pack a phone test payload (droidloom-update candidate-stage) as the
     /// package pair, with the release's recipe in the same Arch builder.
@@ -1096,6 +1107,11 @@ fn execute() -> Result<()> {
             payload,
             destination,
         } => base::install(&payload, &destination),
+        Action::BuildSplit {
+            source,
+            jobs,
+            output,
+        } => split::build(source, jobs, &output),
     }
 }
 fn main() {

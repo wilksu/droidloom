@@ -31,7 +31,12 @@ pub fn variant_of_dir(directory: &Path) -> Variant {
     if let Ok(manifest) = Manifest::load(&directory.join("manifest.json")) {
         return manifest.variant;
     }
-    if directory == Path::new(MICROG_DIRECTORY) {
+    if directory == Path::new(MICROG_DIRECTORY)
+        || directory
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.contains("microg"))
+    {
         Variant::Microg
     } else {
         Variant::Gapps
@@ -88,7 +93,7 @@ pub(crate) fn partition_image(spec: &CellSpec, role: &str) -> PathBuf {
     directory.join("images").join(format!("{role}.img"))
 }
 
-fn trusted_file(path: &Path) -> Result<()> {
+fn trusted_root_file(path: &Path) -> Result<()> {
     // Every ancestor must be root-owned and not writable by another identity.
     // Reject symlinks in the add-on tree so validation and mount select the
     // same package-owned names throughout the pre-boot transaction.
@@ -141,15 +146,18 @@ pub(crate) fn validated_addon(spec: &CellSpec) -> Result<Option<(Variant, ImageL
         )
         .into());
     }
-    trusted_file(&directory.join("manifest.json"))?;
+    crate::external_runtime::check_spec_trusted_file(&directory.join("manifest.json"), spec)?;
     let manifest = Manifest::load(&directory.join("manifest.json"))?;
     for role in manifest.variant.addon_roles() {
-        trusted_file(&directory.join("images").join(format!("{role}.img")))?;
+        crate::external_runtime::check_spec_trusted_file(
+            &directory.join("images").join(format!("{role}.img")),
+            spec,
+        )?;
     }
     // Taken before hashing, so an image rewritten meanwhile no longer matches.
     let checked = Verified::now(spec, directory, &manifest)?;
     let record = Path::new(VERIFIED);
-    if trusted_file(record).is_ok() && Verified::read(record).ok().as_ref() == Some(&checked) {
+    if trusted_root_file(record).is_ok() && Verified::read(record).ok().as_ref() == Some(&checked) {
         return Ok(Some((manifest.variant, manifest.layout)));
     }
     manifest.verify_images(&spec.image_dir, directory, TARGET_ARCHITECTURE)?;

@@ -608,6 +608,8 @@ pub enum ControlError {
 
 struct ActiveCell {
     spec_path: PathBuf,
+    configured_spec: CellSpec,
+    effective_spec_path: Option<PathBuf>,
     spec: CellSpec,
     cell: DevelopmentCell,
     ready_init: std::cell::Cell<Option<u32>>,
@@ -650,6 +652,9 @@ impl ActiveCell {
             eprintln!("droidloomd: stopping Android without its last package changes: {error}");
         }
         self.cell.stop().map_err(development_error)?;
+        if let Some(effective) = self.effective_spec_path.take() {
+            let _ = fs::remove_file(effective);
+        }
         fs::File::open(&self.spec.data_dir)
             .and_then(|storage| {
                 // SAFETY: the descriptor stays open for the call.
@@ -823,10 +828,13 @@ impl Daemon {
     }
 
     fn start(&mut self, peer_uid: u32, spec_path: &Path) -> Result<ControlResponse, ControlError> {
-        let spec = load_authorized_spec(peer_uid, spec_path, &self.config.spec_directory)?;
+        let configured_spec =
+            load_authorized_spec(peer_uid, spec_path, &self.config.spec_directory)?;
         if let Some(active) = &self.active {
-            if active.spec == spec {
-                return Ok(self.success(format!("cell {} is already running", spec.id())));
+            if active.configured_spec == configured_spec {
+                return Ok(
+                    self.success(format!("cell {} is already running", configured_spec.id()))
+                );
             }
             return Err(ControlError::Invalid(format!(
                 "cell {} is already running from {}",
@@ -834,6 +842,8 @@ impl Daemon {
                 active.spec_path.display()
             )));
         }
+        let spec =
+            crate::external_runtime::resolve(&configured_spec).map_err(ControlError::Invalid)?;
 
         if self.app_list_lost
             && let Some(reason) = app_list::lost(&spec.data_dir)
@@ -850,22 +860,38 @@ impl Daemon {
                 folder.display()
             );
         }
+        let effective_spec_path = if configured_spec.external_runtime {
+            Some(write_effective_spec(&spec)?)
+        } else {
+            None
+        };
+        let worker_spec_path = effective_spec_path.as_deref().unwrap_or(spec_path);
         // The relays and the user's services ask for them.
         spec.android_ids()
             .publish()
             .map_err(|source| io_error("publish the numbers of Android's users", source))?;
         let keymint_relay = keymint_relay::start(&spec);
         let wake_alarms = wake_alarms::start(&spec);
-        let cell = start_development_cell(spec_path, &spec, &self.config.supervisor)
-            .map_err(development_error)?;
+        let cell = match start_development_cell(worker_spec_path, &spec, &self.config.supervisor) {
+            Ok(cell) => cell,
+            Err(error) => {
+                if let Some(effective) = effective_spec_path {
+                    let _ = fs::remove_file(effective);
+                }
+                return Err(development_error(error));
+            }
+        };
         let diagnostics = diagnostics::serve(&spec, cell.host_pid(), &self.config.socket);
+        let media_watch = media_scan::start(&spec, worker_spec_path, &self.config.supervisor);
         self.active = Some(ActiveCell {
             spec_path: spec_path.to_owned(),
+            configured_spec,
+            effective_spec_path,
             spec: spec.clone(),
             cell,
             ready_init: std::cell::Cell::new(None),
             started: Instant::now(),
-            _media: media_scan::start(&spec, spec_path, &self.config.supervisor),
+            _media: media_watch,
             _host_lock: host_lock::start(&spec),
             _fprintd_relay: fprintd_relay::start(&spec),
             _keymint_relay: keymint_relay,
@@ -913,7 +939,8 @@ impl Daemon {
         peer_uid: u32,
         spec_path: &Path,
     ) -> Result<ControlResponse, ControlError> {
-        load_authorized_spec(peer_uid, spec_path, &self.config.spec_directory)?;
+        let configured = load_authorized_spec(peer_uid, spec_path, &self.config.spec_directory)?;
+        crate::external_runtime::resolve(&configured).map_err(ControlError::Invalid)?;
         if self.active.is_some() {
             self.stop(peer_uid)?;
         }
@@ -942,7 +969,7 @@ impl Daemon {
             ))
         })?;
         let was_running = match &self.active {
-            Some(active) if active.spec == spec => true,
+            Some(active) if active.configured_spec == spec => true,
             Some(active) => {
                 return Err(ControlError::Invalid(format!(
                     "cell {} is running from {}",
@@ -1692,7 +1719,7 @@ impl Daemon {
         if self
             .active
             .as_ref()
-            .is_some_and(|active| active.spec != requested)
+            .is_some_and(|active| active.configured_spec != requested)
         {
             return Err(ControlError::Invalid(
                 "the running cell does not match the requested specification".into(),
@@ -1713,7 +1740,7 @@ impl Daemon {
         if let Some(expected_spec) = expected_spec {
             let requested =
                 load_authorized_spec(peer_uid, expected_spec, &self.config.spec_directory)?;
-            if active.spec != requested {
+            if active.configured_spec != requested {
                 return Err(ControlError::Invalid(
                     "the running cell does not match the requested specification".into(),
                 ));
@@ -2144,6 +2171,29 @@ fn load_authorized_spec(
     let spec = load_spec(path)?;
     authorize_spec(peer_uid, &spec)?;
     Ok(spec)
+}
+
+fn write_effective_spec(spec: &CellSpec) -> Result<PathBuf, ControlError> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = spec.runtime_dir.parent().ok_or_else(|| {
+        ControlError::Invalid("cell runtime_dir must have a parent directory".into())
+    })?;
+    fs::create_dir_all(parent)
+        .map_err(|source| io_error("create effective specification directory", source))?;
+    let path = parent.join(format!("{}.effective-spec.json", spec.id()));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|source| io_error("create temporary effective specification", source))?;
+    let encoded = serde_json::to_vec_pretty(spec)?;
+    temp.write_all(&encoded)
+        .map_err(|source| io_error("write effective specification", source))?;
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|source| io_error("set permissions on effective specification", source))?;
+    temp.persist(&path)
+        .map_err(|err| io_error("publish effective specification", err.error))?;
+    Ok(path)
 }
 
 fn authorize_spec(peer_uid: u32, spec: &CellSpec) -> Result<(), ControlError> {

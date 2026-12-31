@@ -2,3 +2,13 @@
 ; binder context managers, and its file labels are written from the host.
 (allow unconfined_service_t self (binder (call transfer set_context_mgr impersonate)))
 (allow unconfined_service_t self (capability2 (mac_admin)))
+(allow unconfined_service_t self (process (execmem execstack)))
+(allow unconfined_t self (binder (call transfer set_context_mgr impersonate)))
+; External runtime mode mounts and executes read-only Android images, libraries
+; and Teto translator overlays stored under ~/.local/share/droidloom.
+(allow unconfined_service_t data_home_t (dir (getattr search open read lock ioctl)))
+(allow unconfined_service_t data_home_t (file (getattr open read lock ioctl map execute execute_no_trans execmod)))
+(allow unconfined_service_t data_home_t (lnk_file (getattr read)))
+(allow unconfined_service_t user_home_t (dir (getattr search open read lock ioctl)))
+(allow unconfined_service_t user_home_t (file (getattr open read lock ioctl map execute execute_no_trans execmod)))
+(allow unconfined_service_t user_home_t (lnk_file (getattr read)))

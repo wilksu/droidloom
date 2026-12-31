@@ -166,13 +166,31 @@ static void resolve(struct dl_volume *v) {
     }
 }
 
+static int find_json_string(const char *object, size_t size, const char *wanted,
+        char *out, int maxlen) {
+    struct spa_json root, sub;
+    spa_json_init(&root, object, size);
+    if (spa_json_enter_object(&root, &sub) < 0) return -EINVAL;
+    char key[128];
+    const char *val;
+    int len;
+    while (spa_json_get_string(&sub, key, sizeof(key)) > 0) {
+        if ((len = spa_json_next(&sub, &val)) <= 0) return -EINVAL;
+        if (strcmp(key, wanted) == 0)
+            return spa_json_parse_stringn(val, len, out, maxlen);
+        if (spa_json_is_container(val, len) && spa_json_container_len(&sub, val, len) <= 0)
+            return -EINVAL;
+    }
+    return -ENOENT;
+}
+
 static int metadata_property(void *data, uint32_t subject, const char *key,
         const char *type SPA_UNUSED,
         const char *value) {
     struct dl_volume *v = data;
     if (subject != PW_ID_CORE || (key && strcmp(key, "default.audio.sink") != 0)) return 0;
     v->default_name[0] = 0;
-    if (value && spa_json_str_object_find(value, strlen(value), "name", v->default_name,
+    if (value && find_json_string(value, strlen(value), "name", v->default_name,
             sizeof(v->default_name)) < 0)
         v->default_name[0] = 0;
     resolve(v);

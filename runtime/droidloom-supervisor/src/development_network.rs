@@ -481,6 +481,8 @@ mod tests {
             shared_storage_directories: Vec::new(),
             share_user_folders: false,
             isolated_root: false,
+            external_runtime: false,
+            external_runtime_dir: None,
             host_contacts: false,
             data_dir: PathBuf::from("/data"),
             runtime_dir: PathBuf::from("/run/droidloom/cells/test"),

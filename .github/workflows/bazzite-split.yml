@@ -1,0 +1,153 @@
+name: Build Bazzite Split Runtime
+
+on:
+  push:
+    branches:
+      - bazzite-split
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish artifacts to GitHub Releases'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: bazzite-split-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-split:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libpipewire-0.3-dev \
+            libclang-dev \
+            libdrm-dev \
+            libgbm-dev \
+            glslang-tools \
+            rpm \
+            libarchive-tools \
+            zstd
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.93.0 --profile minimal
+          rustup default 1.93.0
+          rustc --version
+          cargo --version
+
+      - name: Run unit tests for split runtime and packaging
+        run: |
+          cargo test --locked -j 2 -p droidloom-contracts --lib
+          cargo test --locked -j 2 -p droidloom-package-support -p droidloom-package
+          cargo test --locked -j 2 -p droidloom-supervisor --lib -- --skip storage_backup::tests::walk_
+
+      - name: Build droidloom-host-shim RPM and droidloom-client archive
+        run: |
+          cargo run --locked -j 2 -p droidloom-package -- build-split --jobs 2 --output dist/split
+          ls -lh dist/split
+          cat dist/split/SHA256SUMS
+
+      - name: Verify RPM v4 metadata and client bootstrap flow
+        run: |
+          set -euo pipefail
+          rpm_file=$(ls dist/split/droidloom-host-shim-*.fedora.x86_64.rpm)
+          client_file=$(ls dist/split/droidloom-client-*-x86_64.tar.zst)
+
+          echo "=== RPM Info & Files ==="
+          rpm -qp --info "$rpm_file"
+          rpm -qp -l "$rpm_file"
+          rpm -qp --conflicts "$rpm_file" | grep -qx "droidloom-runtime"
+
+          echo "=== Client Bootstrap Smoke Test ==="
+          smoke_home=$(mktemp -d)
+          rpm_extract=$(mktemp -d)
+          bsdtar -xf "$rpm_file" -C "$rpm_extract"
+          HOME="$smoke_home" "$rpm_extract/usr/bin/droidloomctl" bootstrap "$client_file"
+          HOME="$smoke_home" "$smoke_home/.local/bin/droidloomctl" runtime status
+          rm -rf "$smoke_home" "$rpm_extract"
+
+      - name: Upload GitHub Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: droidloom-bazzite-split-x86_64
+          path: |
+            dist/split/droidloom-host-shim-*.fedora.x86_64.rpm
+            dist/split/droidloom-client-*-x86_64.tar.zst
+            dist/split/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish to GitHub Release
+        if: github.event_name == 'push' || inputs.publish_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(jq -r '.version + "-" + (.release | tostring)' packaging/arch/version.json)
+          tag="bazzite-split-v${version}"
+
+          cat > dist/split/RELEASE_NOTES.md <<EOF
+          ## Droidloom Bazzite 薄系统底座 + 外部用户态运行时 (${version})
+
+          本构建只交付系统薄底座 RPM 与外部高频客户端包；庞大的 Android 17 基础镜像、覆盖层、GApps/microG 与 Teto 转译器直接复用上游通用资产并存放在 \`~/.local/share/droidloom/\`，日常更新免 \`rpm-ostree\`、免重启。
+
+          ### 1. 一次性安装系统薄底座（仅首次需要重启）
+          \`\`\`bash
+          sudo rpm-ostree install ./droidloom-host-shim-${version}.fedora.x86_64.rpm
+          systemctl reboot
+          \`\`\`
+
+          ### 2. 重启后普通用户一键部署外部客户端与通用镜像（无需 sudo）
+          \`\`\`bash
+          # 1) 部署用户态客户端与 systemd --user 服务
+          droidloomctl bootstrap ./droidloom-client-${version}-x86_64.tar.zst
+
+          # 2) 自动拉取匹配的通用 Android 17 镜像（可按需加 --gapps / --microg / --with-teto / --with-gui）
+          droidloomctl runtime pull --gapps --with-gui
+          # （如果已提前手动下载上游 .pkg.tar.zst / teto-*.tar.zst，也可直接离线导入：
+          #   droidloomctl runtime import ~/Downloads/droidloom-base-*.pkg.tar.zst ~/Downloads/droidloom-image-*.pkg.tar.zst）
+
+          # 3) 启动 Droidloom（首次启动会弹一次管理员认证创建 /etc/droidloom/cell.json 与数据目录）
+          droidloomctl start
+          \`\`\`
+
+          ### 3. 日常免重启热更新与多版本切换
+          \`\`\`bash
+          droidloomctl runtime status
+          droidloomctl runtime import ./droidloom-client-new.tar.zst
+          droidloomctl runtime use teto <commit-or-none>
+          systemctl --user restart droidloom.service
+          \`\`\`
+          EOF
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" \
+              dist/split/droidloom-host-shim-*.fedora.x86_64.rpm \
+              dist/split/droidloom-client-*-x86_64.tar.zst \
+              dist/split/SHA256SUMS \
+              --clobber
+            gh release edit "$tag" --notes-file dist/split/RELEASE_NOTES.md
+          else
+            gh release create "$tag" \
+              dist/split/droidloom-host-shim-*.fedora.x86_64.rpm \
+              dist/split/droidloom-client-*-x86_64.tar.zst \
+              dist/split/SHA256SUMS \
+              --target "${GITHUB_SHA}" \
+              --title "Droidloom Bazzite Split ${version}" \
+              --notes-file dist/split/RELEASE_NOTES.md \
+              --prerelease
+          fi

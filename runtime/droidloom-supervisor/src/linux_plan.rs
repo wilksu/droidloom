@@ -929,6 +929,8 @@ mod tests {
             shared_storage_directories: Vec::new(),
             share_user_folders: false,
             isolated_root: false,
+            external_runtime: false,
+            external_runtime_dir: None,
             host_contacts: false,
             data_dir: "/var/lib/droidloom/users/1000/data".into(),
             runtime_dir: "/run/droidloom/cells/u1000".into(),

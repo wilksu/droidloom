@@ -351,6 +351,9 @@ fn storage_needs_setup(spec: &Value, addons: &Addons, data: &Path) -> Result<boo
     {
         return Ok(true);
     }
+    if spec["external_runtime"] == json!(true) {
+        return Ok(false);
+    }
     Ok(wanted_addon(addons, data)?.is_some_and(|wanted| wanted != configured_addon(spec)))
 }
 fn configuration(
@@ -382,6 +385,8 @@ fn configuration(
             "shared_storage_directories",
             "share_user_folders",
             "isolated_root",
+            "external_runtime",
+            "external_runtime_dir",
             "host_contacts",
             "subordinate_uids",
             "subordinate_gids",
@@ -389,6 +394,12 @@ fn configuration(
             if let Some(value) = previous.get(key) {
                 recipe[key] = value.clone();
             }
+        }
+    }
+    if recipe["external_runtime"] == json!(true) {
+        recipe["isolated_root"] = json!(true);
+        if let Some(map) = recipe.as_object_mut() {
+            map.remove("gapps_dir");
         }
     }
     let data = Path::new(
@@ -418,7 +429,13 @@ fn start_at_login(home: &Path) -> Result<()> {
         std::env::var_os(variable).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(default))
     };
     let done = folder("XDG_STATE_HOME", ".local/state").join("droidloom/starts-at-login");
-    let Some(unit) = USER_UNITS.into_iter().find(|unit| Path::new(unit).exists()) else {
+    let user_unit = folder("XDG_DATA_HOME", ".local/share").join("systemd/user/droidloom.service");
+    let unit = USER_UNITS
+        .into_iter()
+        .map(PathBuf::from)
+        .chain(std::iter::once(user_unit))
+        .find(|unit| unit.exists());
+    let Some(unit) = unit else {
         return Ok(());
     };
     if done.exists() {
@@ -426,7 +443,7 @@ fn start_at_login(home: &Path) -> Result<()> {
     }
     let wants = folder("XDG_CONFIG_HOME", ".config").join("systemd/user/graphical-session.target.wants");
     fs::create_dir_all(&wants)?;
-    match std::os::unix::fs::symlink(unit, wants.join("droidloom.service")) {
+    match std::os::unix::fs::symlink(&unit, wants.join("droidloom.service")) {
         Ok(()) => eprintln!("Droidloom now starts with your session. To turn that off: systemctl --user disable droidloom.service"),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
@@ -575,13 +592,23 @@ fn setup(
         &graphics,
     )?;
     let data = PathBuf::from(spec["data_dir"].as_str().unwrap());
-    if let Some(notice) = apply_addon(&mut spec, &Addons::system(), &data)? {
+    let external = spec["external_runtime"] == json!(true);
+    if !external && let Some(notice) = apply_addon(&mut spec, &Addons::system(), &data)? {
         println!("{notice}");
     }
     let data = data.as_path();
     root_directory(data, 0o700)?;
     droidloom_supervisor::host_storage::prepare(data)?;
-    if let Some(isolation) = choices.isolation {
+    if external {
+        if choices.isolation == Some(Switch::Off) {
+            return Err(
+                "external runtime mode requires isolation to stay on so user-owned files never run as host root"
+                    .into(),
+            );
+        }
+        droidloom_supervisor::isolated_root::check_host(data)?;
+        turn(&mut spec, ISOLATED_ROOT, Switch::On);
+    } else if let Some(isolation) = choices.isolation {
         if isolation == Switch::On {
             droidloom_supervisor::isolated_root::check_host(data)?;
         }
@@ -693,6 +720,12 @@ fn isolation(choice: Option<Switch>, json: bool) -> Result<()> {
         println!("{state} already.");
         return Ok(());
     }
+    if choice == Switch::Off && spec["external_runtime"] == json!(true) {
+        return Err(
+            "external runtime mode requires isolation to stay on so user-owned files never run as host root"
+                .into(),
+        );
+    }
     eprintln!("Administrator authentication is needed to write {SPEC}. Android's apps and data stay as they are.");
     choose(&spec, "--isolation", choice)
 }
@@ -738,6 +771,24 @@ fn contacts(choice: Option<Switch>, json: bool) -> Result<()> {
     eprintln!("Administrator authentication is needed to write {SPEC}.");
     choose(&spec, "--contacts", choice)
 }
+fn external_active_addon(uid: u32) -> Option<Variant> {
+    let home = user(uid).ok()?.home;
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"));
+    let slot = fs::canonicalize(data_home.join("droidloom/addons/current")).ok()?;
+    for candidate in [
+        slot.clone(),
+        slot.join("usr/lib/droidloom/addons/gapps"),
+        slot.join("usr/lib/droidloom/addons/microg"),
+    ] {
+        if candidate.join("manifest.json").is_file() {
+            return Some(droidloom_supervisor::gapps::variant_of_dir(&candidate));
+        }
+    }
+    None
+}
 /// Explain the reset, then do it through pkexec as the caller.
 fn reset_data() -> Result<()> {
     let uid = unsafe { libc::getuid() };
@@ -753,17 +804,22 @@ fn reset_data() -> Result<()> {
     eprintln!(
         "Droidloom stops, and Android starts over on new, empty storage. The current storage is not deleted: it is renamed beside {data}."
     );
-    match Addons::system().installed()? {
+    let active_addon = if spec["external_runtime"] == json!(true) {
+        external_active_addon(uid)
+    } else {
+        Addons::system().installed()?
+    };
+    match active_addon {
         Some(variant) => {
             eprintln!(
-                "The new storage starts with {}, because {} is installed.",
+                "The new storage starts with {}, because {} is active.",
                 variant.label(),
                 variant.package_name(),
             );
         }
         None => {
             eprintln!(
-                "The new storage starts without Google apps or microG, because neither droidloom-gapps nor droidloom-microg is installed."
+                "The new storage starts without Google apps or microG, because neither droidloom-gapps nor droidloom-microg is active."
             );
         }
     }
@@ -854,11 +910,25 @@ fn before(remove: bool) -> Result<()> {
         if let Some(value) = optional_json(Path::new(STATE))? {
             let state: SetupState = serde_json::from_value(value)?;
             let account = user(state.uid)?;
-            run(Command::new("runuser")
-                .args(["-u", &account.name, "--", "env"])
-                .arg(format!("XDG_DATA_HOME={}", state.data_home.display()))
-                .arg(format!("XDG_STATE_HOME={}", state.state_home.display()))
-                .args(["/usr/bin/droidloom-applications", "--remove-managed"]))?;
+            let external_apps = state
+                .data_home
+                .join("droidloom/client/current/bin/droidloom-applications");
+            let system_apps = Path::new("/usr/bin/droidloom-applications");
+            let apps_binary = if system_apps.is_file() {
+                Some(system_apps.to_path_buf())
+            } else if external_apps.is_file() {
+                Some(external_apps)
+            } else {
+                None
+            };
+            if let Some(apps_binary) = apps_binary {
+                run(Command::new("runuser")
+                    .args(["-u", &account.name, "--", "env"])
+                    .arg(format!("XDG_DATA_HOME={}", state.data_home.display()))
+                    .arg(format!("XDG_STATE_HOME={}", state.state_home.display()))
+                    .arg(apps_binary)
+                    .arg("--remove-managed"))?;
+            }
         }
         for path in [RULE, ENVIRONMENT, STATE] {
             match fs::remove_file(path) {

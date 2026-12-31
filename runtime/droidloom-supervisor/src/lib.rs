@@ -18,6 +18,7 @@ mod cpu_placement;
 pub mod development;
 mod development_network;
 mod dhcp_responder;
+pub mod external_runtime;
 mod filesystem_guard;
 pub mod gapps;
 mod host_calls;
@@ -28,6 +29,7 @@ pub mod isolated_root;
 pub mod linux_plan;
 mod loop_devices;
 mod package_cache;
+pub mod runtime_manager;
 pub mod storage_backup;
 pub mod storage_migration;
 mod tracing;
@@ -256,6 +258,15 @@ pub struct CellSpec {
     /// it what only its own root may.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub isolated_root: bool,
+    /// Resolve Android base images, overlays, optional Teto translator and
+    /// optional service add-ons from the cell owner's `~/.local/share/droidloom`
+    /// directory at each start. Requires `isolated_root` to be `true`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_runtime: bool,
+    /// Optional explicit external runtime root directory; omitted uses
+    /// `<host_uid home>/.local/share/droidloom`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_runtime_dir: Option<PathBuf>,
     /// Android's contacts are the ones on the host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host_contacts: bool,
@@ -367,6 +378,16 @@ impl CellSpec {
             .is_some_and(|path| !is_normal_absolute(path))
         {
             problems.push("android_init must be a normalized absolute path".into());
+        }
+        if self.external_runtime && !self.isolated_root {
+            problems.push("external_runtime requires isolated_root to be true".into());
+        }
+        if self
+            .external_runtime_dir
+            .as_deref()
+            .is_some_and(|path| !is_normal_absolute(path))
+        {
+            problems.push("external_runtime_dir must be a normalized absolute path".into());
         }
 
         let mut override_targets = BTreeSet::new();
@@ -815,6 +836,8 @@ mod tests {
             shared_storage_directories: Vec::new(),
             share_user_folders: false,
             isolated_root: false,
+            external_runtime: false,
+            external_runtime_dir: None,
             host_contacts: false,
             data_dir: "/var/lib/droidloom/users/1000/data".into(),
             runtime_dir: "/run/droidloom/cells/u1000".into(),
