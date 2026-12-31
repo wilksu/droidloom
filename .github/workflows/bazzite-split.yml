@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install host build dependencies
         run: |
@@ -51,6 +51,7 @@ jobs:
 
       - name: Run unit tests for split runtime and packaging
         run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           cargo test --locked -j 2 -p droidloom-contracts --lib
           cargo test --locked -j 2 -p droidloom-package-support -p droidloom-package
           cargo test --locked -j 2 -p droidloom-supervisor --lib -- --skip storage_backup::tests::walk_
