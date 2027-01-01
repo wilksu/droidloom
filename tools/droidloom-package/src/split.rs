@@ -147,7 +147,9 @@ fn write_file(dst: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 
-fn shim_rpm_spec(version: &Version, staged_root: &Path) -> String {
+const SPLIT_REVISION: u32 = 1;
+
+fn shim_rpm_spec(version: &Version, split_rel: &str, staged_root: &Path) -> String {
     let stop = format!("[ ! -x {HELPER_PATH} ] || {HELPER_PATH} before-upgrade\n");
     let configure = format!("[ ! -x {HELPER_PATH} ] || {HELPER_PATH} after-install\n");
     format!(
@@ -190,7 +192,7 @@ fn shim_rpm_spec(version: &Version, staged_root: &Path) -> String {
          fi\n\
          {configure}",
         ver = version.version,
-        rel = version.release,
+        rel = split_rel,
         root = staged_root.display(),
     )
 }
@@ -209,6 +211,7 @@ pub fn build(
     let cpus = compiler_cpus()?;
     let jobs = explicit_jobs.unwrap_or(cpus.len()).clamp(1, cpus.len());
     let version = Version::read(&repo, Architecture::X86_64)?;
+    let split_rel = format!("{}.{SPLIT_REVISION}", version.release);
 
     fs::create_dir_all(output)?;
     let output = output.canonicalize()?;
@@ -244,6 +247,7 @@ pub fn build(
     let pkg_identity = json!({
         "version": version.version,
         "release": version.release,
+        "split_release": split_rel,
         "architecture": version.architecture,
         "split_runtime": true,
     });
@@ -330,11 +334,11 @@ pub fn build(
     let rpm_top = work.path().join("rpmbuild");
     fs::create_dir_all(&rpm_top)?;
     let spec_file = rpm_top.join("droidloom-host-shim.spec");
-    fs::write(&spec_file, shim_rpm_spec(&version, &shim_root))?;
+    fs::write(&spec_file, shim_rpm_spec(&version, &split_rel, &shim_root))?;
 
     let rpm_name = format!(
         "droidloom-host-shim-{}-{}.fedora.x86_64.rpm",
-        version.version, version.release
+        version.version, split_rel
     );
     let define = |k: &str, v: &str| ["--define".to_owned(), format!("{k} {v}")];
     run(Command::new("rpmbuild")
@@ -414,7 +418,7 @@ pub fn build(
         &serde_json::to_vec_pretty(&pkg_identity)?,
         0o644,
     )?;
-    let rel_str = format!("{}-{}", version.version, version.release);
+    let rel_str = format!("{}-{split_rel}", version.version);
     write_file(
         &client_root.join("client-manifest.json"),
         &serde_json::to_vec_pretty(&json!({
@@ -426,8 +430,8 @@ pub fn build(
     )?;
 
     let client_name = format!(
-        "droidloom-client-{}-{}-x86_64.tar.zst",
-        version.version, version.release
+        "droidloom-client-{}-{split_rel}-x86_64.tar.zst",
+        version.version
     );
     let client_archive = output.join(&client_name);
     run(Command::new("tar")

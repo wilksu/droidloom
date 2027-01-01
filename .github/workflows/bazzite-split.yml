@@ -22,11 +22,11 @@ permissions:
 jobs:
   build-split:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install host build dependencies
+      - name: Install host build and KVM test dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -40,7 +40,11 @@ jobs:
             glslang-tools \
             rpm \
             libarchive-tools \
-            zstd
+            zstd \
+            qemu-system-x86 \
+            qemu-utils \
+            cloud-image-utils \
+            openssh-client
 
       - name: Install pinned Rust toolchain
         run: |
@@ -49,12 +53,14 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Run unit tests for split runtime and packaging
+      - name: Run unit and kernel idmap tests for split runtime
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           cargo test --locked -j 2 -p droidloom-contracts --lib
           cargo test --locked -j 2 -p droidloom-package-support -p droidloom-package
           cargo test --locked -j 2 -p droidloom-supervisor --lib -- --skip storage_backup::tests::walk_
+          test_bin=$(cargo test --locked -j 2 -p droidloom-supervisor --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable' | head -n1)
+          sudo "$test_bin" isolated_root::tests::external_user_owned_read_only_mounts_become_android_root_inside_cell --exact --nocapture --test-threads=1
 
       - name: Build droidloom-host-shim RPM and droidloom-client archive
         run: |
@@ -81,6 +87,299 @@ jobs:
           HOME="$smoke_home" "$smoke_home/.local/bin/droidloomctl" runtime status
           rm -rf "$smoke_home" "$rpm_extract"
 
+      - name: End-to-End Android 17 Boot on Fedora 45 KVM (SELinux Enforcing + Btrfs /var/home)
+        run: |
+          set -euo pipefail
+          sudo chmod 666 /dev/kvm
+
+          if [ -d /mnt ] && [ "$(df --output=avail /mnt | tail -n1)" -gt 20000000 ]; then
+            vm_dir=$(sudo mktemp -d /mnt/fedora-e2e-XXXXXX)
+            sudo chown "$USER:$USER" "$vm_dir"
+          else
+            vm_dir=$(mktemp -d "${RUNNER_TEMP}/fedora-e2e-XXXXXX")
+          fi
+          echo "Using VM workspace: $vm_dir"
+          df -h "$vm_dir"
+
+          cleanup_vm() {
+            if [ -f "$vm_dir/qemu.pid" ]; then
+              kill -9 "$(cat "$vm_dir/qemu.pid")" >/dev/null 2>&1 || true
+            fi
+            rm -rf "$vm_dir"
+          }
+          trap cleanup_vm EXIT
+
+          echo "=== Downloading Fedora 45 Cloud Base qcow2 ==="
+          curl -fsSL --retry 3 -o "$vm_dir/fedora-base.qcow2" \
+            https://download.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2
+          qemu-img create -f qcow2 -F qcow2 -b "$vm_dir/fedora-base.qcow2" "$vm_dir/fedora-disk.qcow2" 30G
+
+          ssh-keygen -t ed25519 -N "" -f "$vm_dir/id_ed25519" -q
+          pubkey=$(cat "$vm_dir/id_ed25519.pub")
+          cat > "$vm_dir/user-data" <<EOF
+          #cloud-config
+          ssh_authorized_keys:
+            - ${pubkey}
+          growpart:
+            mode: auto
+            devices: ['/']
+          resize_rootfs: true
+          EOF
+          cat > "$vm_dir/meta-data" <<EOF
+          instance-id: fedora-droidloom-e2e
+          local-hostname: mia-e2e
+          EOF
+          cloud-localds "$vm_dir/seed.iso" "$vm_dir/user-data" "$vm_dir/meta-data"
+
+          boot_vm() {
+            qemu-system-x86_64 \
+              -enable-kvm \
+              -cpu host \
+              -smp 4 \
+              -m 8192 \
+              -display none \
+              -serial "file:$vm_dir/serial.log" \
+              -drive "file=$vm_dir/fedora-disk.qcow2,if=virtio,cache=unsafe" \
+              -drive "file=$vm_dir/seed.iso,if=virtio,format=raw,readonly=on" \
+              -device virtio-gpu-pci \
+              -device virtio-rng-pci \
+              -netdev user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22 \
+              -device virtio-net-pci,netdev=net0 \
+              -daemonize \
+              -pidfile "$vm_dir/qemu.pid"
+          }
+
+          ssh_opts=(-i "$vm_dir/id_ed25519" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -p 2222)
+          wait_ssh() {
+            for i in $(seq 1 60); do
+              if ssh "${ssh_opts[@]}" fedora@127.0.0.1 "true" >/dev/null 2>&1; then
+                return 0
+              fi
+              sleep 2
+            done
+            echo "Timed out waiting for Fedora VM SSH; serial console tail:"
+            tail -n 120 "$vm_dir/serial.log" || true
+            return 1
+          }
+
+          boot_vm
+          wait_ssh
+
+          echo "=== Installing Fedora packages, Wayland compositor, and kernel modules ==="
+          needs_reboot=$(ssh "${ssh_opts[@]}" fedora@127.0.0.1 '
+            set -euo pipefail
+            if ! sudo modprobe virtio_gpu 2>/dev/null || ! sudo modprobe erofs 2>/dev/null; then
+              if ! sudo dnf install -y -q "kernel-modules-$(uname -r)" "kernel-modules-extra-$(uname -r)" 2>/dev/null; then
+                sudo dnf upgrade -y -q kernel-core
+                sudo dnf install -y -q kernel-modules kernel-modules-extra
+                echo "REBOOT_REQUIRED"
+              fi
+            fi
+          ')
+          if echo "$needs_reboot" | grep -q "REBOOT_REQUIRED"; then
+            echo "Kernel upgraded to match available kernel-modules; rebooting Fedora VM..."
+            ssh "${ssh_opts[@]}" fedora@127.0.0.1 "sudo systemctl reboot" || true
+            sleep 8
+            wait_ssh
+          fi
+
+          ssh "${ssh_opts[@]}" fedora@127.0.0.1 '
+            set -euo pipefail
+            sudo dnf install -y -q \
+              sway \
+              wayland-utils \
+              mesa-dri-drivers \
+              mesa-libEGL \
+              mesa-libGLES \
+              mesa-libgbm \
+              mesa-vulkan-drivers \
+              pipewire \
+              wireplumber \
+              polkit \
+              e2fsprogs \
+              iproute \
+              nftables \
+              iptables-nft \
+              android-tools \
+              tar \
+              zstd \
+              jq \
+              curl \
+              policycoreutils \
+              audit
+            sudo modprobe virtio_gpu
+            sudo modprobe erofs
+            sudo modprobe overlay
+            grep -qw binder /proc/filesystems || sudo modprobe binder_linux
+          '
+
+          echo "=== Reproducing Bazzite Btrfs /home -> /var/home layout and SELinux Enforcing ==="
+          ssh "${ssh_opts[@]}" fedora@127.0.0.1 '
+            set -euo pipefail
+            test "$(getenforce)" = "Enforcing"
+            df -T /
+            if [ ! -L /home ]; then
+              sudo mkdir -p /var/home
+              sudo cp -a /home/. /var/home/
+              sudo rm -rf /home
+              sudo ln -s var/home /home
+              sudo restorecon -Rv /home /var/home >/dev/null
+            fi
+            sudo usermod --add-subuids 100000-199999 --add-subgids 100000-199999 fedora
+            sudo loginctl enable-linger fedora
+          '
+
+          rpm_file=$(ls dist/split/droidloom-host-shim-*.fedora.x86_64.rpm)
+          client_file=$(ls dist/split/droidloom-client-*-x86_64.tar.zst)
+          scp -i "$vm_dir/id_ed25519" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P 2222 \
+            "$rpm_file" "$client_file" fedora@127.0.0.1:/tmp/
+
+          echo "=== Installing droidloom-host-shim RPM and strictly validating SELinux CIL ==="
+          ssh "${ssh_opts[@]}" fedora@127.0.0.1 '
+            set -euo pipefail
+            sudo dnf install -y /tmp/droidloom-host-shim-*.fedora.x86_64.rpm
+            # Strictly install CIL without `|| true` so any SELinux policy error fails CI!
+            sudo semodule -X 200 -i /usr/share/selinux/packages/droidloom.cil
+            sudo semodule -l | grep -qx droidloom
+            test "$(getenforce)" = "Enforcing"
+          '
+
+          echo "=== Bootstrapping droidloom-client and pulling upstream 0.1.0-75 Android images + Teto as UID 1000 ==="
+          ssh "${ssh_opts[@]}" fedora@127.0.0.1 '
+            set -euo pipefail
+            test "$(id -u)" = "1000"
+            /usr/bin/droidloomctl bootstrap /tmp/droidloom-client-*-x86_64.tar.zst
+            ~/.local/bin/droidloomctl runtime pull --with-teto
+            ~/.local/bin/droidloomctl runtime status
+            ls -laZ ~/.local/share/droidloom/overlay/current/runtime/compat/classpath-compat/bpf/netd.o
+          '
+
+          echo "=== Configuring cell.json for headless QEMU virtio-gpu + lavapipe GPU forwarding ==="
+          ssh "${ssh_opts[@]}" fedora@127.0.0.1 '
+            set -euo pipefail
+            ls -l /dev/dri/renderD* /dev/dma_heap/* || true
+            render_node=$(ls /dev/dri/renderD* | head -n1)
+            sudo install -d -m 0755 -o root -g root /etc/droidloom /var/lib/droidloom /var/lib/droidloom/users /var/lib/droidloom/users/1000
+            sudo install -d -m 0700 -o root -g root /var/lib/droidloom/users/1000/data
+            sudo install -d -m 0755 -o root -g root /var/lib/droidloom/users/1000/data/data /var/lib/droidloom/users/1000/data/metadata
+            jq --arg rn "$render_node" \
+              ". + {
+                host_uid: 1000,
+                render_node: \$rn,
+                graphics_backend: \"forwarding\",
+                data_dir: \"/var/lib/droidloom/users/1000/data\",
+                runtime_dir: \"/run/droidloom/cells/u1000\",
+                denial_socket: \"/run/user/1000/droidloom/native-bridge.sock\",
+                isolated_root: true,
+                external_runtime: true
+              }" /usr/share/droidloom/cell-template.json | sudo tee /etc/droidloom/cell.json >/dev/null
+            sudo chmod 0644 /etc/droidloom/cell.json
+            printf "DROIDLOOM_RENDER_NODE=%s\nDROIDLOOM_GPU=0000:00:00.0\n" "$render_node" | sudo tee /etc/droidloom/runtime.env >/dev/null
+            sudo chmod 0644 /etc/droidloom/runtime.env
+            jq -n --slurpfile ver /usr/share/droidloom/package.json \
+              "{uid: 1000, version: \$ver[0], data_home: \"/home/fedora/.local/share\", state_home: \"/home/fedora/.local/state\"}" \
+              | sudo tee /etc/droidloom/package-state.json >/dev/null
+            sudo chmod 0644 /etc/droidloom/package-state.json
+            sudo tee /etc/polkit-1/rules.d/49-droidloom.rules >/dev/null <<POLKIT
+          polkit.addRule(function(action, subject) {
+            if (action.id === "org.freedesktop.systemd1.manage-units" && subject.user === "fedora" && action.lookup("unit") === "droidloomd.service" && (action.lookup("verb") === "start" || action.lookup("verb") === "stop")) return polkit.Result.YES;
+          });
+          POLKIT
+            sudo chmod 0644 /etc/polkit-1/rules.d/49-droidloom.rules
+            sudo systemctl restart polkit.service
+
+            mkdir -p ~/.config/systemd/user/droidloom-gpu.service.d
+            cat > ~/.config/systemd/user/droidloom-gpu.service.d/qemu-lavapipe.conf <<DROPIN
+          [Service]
+          ExecStartPre=
+          ExecStartPre=+%h/.local/share/droidloom/client/current/bin/droidloom-gpu-server --gpu 0000:00:00.0 --render-node ${render_node} --prepare-devices
+          ExecStart=
+          ExecStart=%h/.local/share/droidloom/client/current/bin/droidloom-gpu-server --gpu 0000:00:00.0 --render-node ${render_node}
+          DROPIN
+          '
+
+          echo "=== Starting headless Sway Wayland compositor, droidloom.service, and waiting for Android 17 ready ==="
+          if ! ssh "${ssh_opts[@]}" fedora@127.0.0.1 '
+            set -euo pipefail
+            export XDG_RUNTIME_DIR=/run/user/1000
+            export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+            render_node=$(ls /dev/dri/renderD* | head -n1)
+
+            sudo sysctl -w kernel.dmesg_restrict=0 >/dev/null
+            systemctl --user daemon-reload
+
+            mkdir -p ~/.config/sway
+            printf "output * resolution 1280x800\n" > ~/.config/sway/config
+            systemd-run --user --unit=headless-sway \
+              --setenv=WLR_BACKENDS=headless \
+              --setenv=WLR_RENDERER=gles2 \
+              --setenv=WLR_RENDER_DRM_DEVICE="$render_node" \
+              --setenv=WLR_LIBINPUT_NO_DEVICES=1 \
+              sway -c ~/.config/sway/config
+
+            wayland_sock=""
+            for i in $(seq 1 30); do
+              wayland_sock=$(ls /run/user/1000/wayland-* 2>/dev/null | grep -v "\.lock$" | head -n1 || true)
+              if [ -n "$wayland_sock" ]; then
+                break
+              fi
+              sleep 1
+            done
+            if [ -z "$wayland_sock" ]; then
+              echo "Headless sway failed to create Wayland socket!"
+              journalctl --user -u headless-sway --no-pager || true
+              exit 1
+            fi
+            export WAYLAND_DISPLAY=$(basename "$wayland_sock")
+            echo "Headless Wayland active on WAYLAND_DISPLAY=$WAYLAND_DISPLAY"
+            wayland-info | grep -E "zwp_linux_dmabuf_v1|wp_fractional_scale_manager_v1|wp_viewporter"
+            systemctl --user set-environment "WAYLAND_DISPLAY=$WAYLAND_DISPLAY" "XDG_SESSION_TYPE=wayland"
+
+            systemctl --user start droidloom.service
+            ~/.local/bin/droidloomctl status
+
+            # Wait up to 240s for full Android 17 boot (Zygote + system_server + framework ready) on CPU Vulkan!
+            timeout 240 ~/.local/bin/droidloomctl wait-ready
+            ~/.local/bin/droidloomctl status
+
+            echo "=== Verifying in-container ownership of external runtime overrides ==="
+            init_pid=$(pgrep -o -f "^/init second_stage")
+            sudo nsenter -t "$init_pid" -m -U --preserve-credentials stat -c "%u:%g %a %n" \
+              /system/bin/init \
+              /system/etc/init/hw/init.rc \
+              /system/framework/services.jar \
+              /apex/com.android.tethering/bin/netbpfload \
+              /apex/com.android.tethering/etc/bpf/mainline/netd.o | tee /tmp/in_cell_owners.txt
+            awk "{ if (\$1 != \"0:0\") { print \"BAD OWNER:\", \$0; exit 1 } }" /tmp/in_cell_owners.txt
+
+            echo "=== Verifying Android launcher applications and SELinux Enforcing zero-AVC ==="
+            ~/.local/bin/droidloomctl list-apps | head -n 20
+            test "$(getenforce)" = "Enforcing"
+            avc_denials=$(sudo journalctl -b -g "avc:  denied" --no-pager || true)
+            if echo "$avc_denials" | grep -E "droidloom|unconfined_service_t|netbpfload|init"; then
+              echo "ERROR: Unexpected SELinux AVC denials detected!"
+              exit 1
+            fi
+            echo "=== E2E BOOT VERIFICATION SUCCEEDED: Android 17 is ready under Fedora 45 SELinux Enforcing + Btrfs /var/home! ==="
+          '; then
+            echo "=== E2E TEST FAILED — DUMPING FULL DIAGNOSTICS FROM FEDORA VM ==="
+            ssh "${ssh_opts[@]}" fedora@127.0.0.1 '
+              export XDG_RUNTIME_DIR=/run/user/1000
+              export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+              echo "--- droidloomctl status ---"
+              ~/.local/bin/droidloomctl status || true
+              echo "--- user units ---"
+              journalctl --user -u headless-sway -u droidloom.service -u droidloom-gpu.service -u droidloom-audio.service -u droidloom-devices.service -u droidloom-recovery.service -n 120 --no-pager || true
+              echo "--- droidloomd.service ---"
+              sudo journalctl -b -u droidloomd.service -n 150 --no-pager || true
+              echo "--- dmesg (init / bpf / selinux) ---"
+              sudo dmesg | tail -n 150 || true
+              echo "--- SELinux AVC denials ---"
+              sudo journalctl -b -g "avc:" --no-pager || true
+            ' || true
+            exit 1
+          fi
+
       - name: Upload GitHub Actions Artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -98,31 +397,38 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version=$(jq -r '.version + "-" + (.release | tostring)' packaging/arch/version.json)
-          tag="bazzite-split-v${version}"
+          base_version=$(jq -r '.version + "-" + (.release | tostring)' packaging/arch/version.json)
+          rpm_file=$(ls dist/split/droidloom-host-shim-*.fedora.x86_64.rpm)
+          split_version=$(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$rpm_file")
+          tag="bazzite-split-v${base_version}"
 
           cat > dist/split/RELEASE_NOTES.md <<EOF
-          ## Droidloom Bazzite 薄系统底座 + 外部用户态运行时 (${version})
+          ## Droidloom Bazzite 薄系统底座 + 外部用户态运行时 (${split_version}，对应上游镜像 ${base_version})
 
-          本构建只交付系统薄底座 RPM 与外部高频客户端包；庞大的 Android 17 基础镜像、覆盖层、GApps/microG 与 Teto 转译器直接复用上游通用资产并存放在 \`~/.local/share/droidloom/\`，日常更新免 \`rpm-ostree\`、免重启。
+          本构建已在 CI 中通过 **Fedora 45 KVM（SELinux \`Enforcing\` + Btrfs \`/var/home\` + 普通用户 \`UID 1000\` + 上游 \`${base_version}\` 镜像与 Teto 转译器）端到端启动至 \`Android is ready\` 实测验证**。
 
-          ### 1. 一次性安装系统薄底座（仅首次需要重启）
+          ### 1. 安装或更新系统薄底座（仅首次或底座更新时需要重启）
           \`\`\`bash
-          sudo rpm-ostree install ./droidloom-host-shim-${version}.fedora.x86_64.rpm
+          # 首次安装：
+          sudo rpm-ostree install ./droidloom-host-shim-${split_version}.fedora.x86_64.rpm
+
+          # 若之前已装过旧版 0.1.0-75 薄底座，先替换它：
+          sudo rpm-ostree uninstall droidloom-host-shim && sudo rpm-ostree install ./droidloom-host-shim-${split_version}.fedora.x86_64.rpm
+
           systemctl reboot
           \`\`\`
 
-          ### 2. 重启后普通用户一键部署外部客户端与通用镜像（无需 sudo）
+          ### 2. 重启后普通用户部署外部客户端与通用镜像（无需 sudo）
           \`\`\`bash
-          # 1) 部署用户态客户端与 systemd --user 服务
-          droidloomctl bootstrap ./droidloom-client-${version}-x86_64.tar.zst
+          # 1) 部署/更新用户态客户端与 systemd --user 服务
+          droidloomctl bootstrap ./droidloom-client-${split_version}-x86_64.tar.zst
 
-          # 2) 自动拉取匹配的通用 Android 17 镜像（可按需加 --gapps / --microg / --with-teto / --with-gui）
-          droidloomctl runtime pull --gapps --with-gui
-          # （如果已提前手动下载上游 .pkg.tar.zst / teto-*.tar.zst，也可直接离线导入：
-          #   droidloomctl runtime import ~/Downloads/droidloom-base-*.pkg.tar.zst ~/Downloads/droidloom-image-*.pkg.tar.zst）
+          # 2) 若尚未导入镜像，可自动拉取或离线导入上游 ${base_version} 通用包（已导入过无需重复导入）
+          droidloomctl runtime status
+          # 在线拉取：droidloomctl runtime pull --gapps --with-gui
+          # 离线导入：droidloomctl runtime import ~/Downloads/droidloom-base-*.pkg.tar.zst ~/Downloads/droidloom-image-*.pkg.tar.zst
 
-          # 3) 启动 Droidloom（首次启动会弹一次管理员认证创建 /etc/droidloom/cell.json 与数据目录）
+          # 3) 启动 Droidloom
           droidloomctl start
           \`\`\`
 
@@ -135,20 +441,24 @@ jobs:
           \`\`\`
           EOF
 
+          # Remove older 0.1.0-75 (unversioned revision) assets if present before uploading 0.1.0-75.1
           if gh release view "$tag" >/dev/null 2>&1; then
+            for old_asset in $(gh release view "$tag" --json assets -q '.assets[].name'); do
+              gh release delete-asset "$tag" "$old_asset" --yes || true
+            done
             gh release upload "$tag" \
               dist/split/droidloom-host-shim-*.fedora.x86_64.rpm \
               dist/split/droidloom-client-*-x86_64.tar.zst \
               dist/split/SHA256SUMS \
               --clobber
-            gh release edit "$tag" --notes-file dist/split/RELEASE_NOTES.md
+            gh release edit "$tag" --target "${GITHUB_SHA}" --title "Droidloom Bazzite Split ${split_version}" --notes-file dist/split/RELEASE_NOTES.md
           else
             gh release create "$tag" \
               dist/split/droidloom-host-shim-*.fedora.x86_64.rpm \
               dist/split/droidloom-client-*-x86_64.tar.zst \
               dist/split/SHA256SUMS \
               --target "${GITHUB_SHA}" \
-              --title "Droidloom Bazzite Split ${version}" \
+              --title "Droidloom Bazzite Split ${split_version}" \
               --notes-file dist/split/RELEASE_NOTES.md \
               --prerelease
           fi

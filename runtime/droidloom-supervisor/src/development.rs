@@ -864,7 +864,7 @@ pub fn enter_development_cell(spec: &CellSpec) -> Result<(), DevelopmentError> {
             |outside| {
                 build_cell(spec, &root, addon).map_err(io::Error::other)?;
                 fs::create_dir(root.join(OLD_ROOT))?;
-                outside.give_owners(&root)?;
+                outside.give_owners(&root, spec.external_runtime.then_some(spec.host_uid))?;
                 pivot_into_cell_root(&root).map_err(io::Error::other)?;
                 outside.finish(&crate::host_calls::start(spec.android_ids())?)
             },
@@ -915,10 +915,9 @@ fn build_cell(
         .find(|file_override| file_override.target == Path::new(ANDROID_SELINUX_COMPAT_TARGET))
         .map(|file_override| file_override.source.as_path());
     let image_selinux_compat = root.join(ANDROID_SELINUX_COMPAT_SOURCE);
-    bind_mount(
+    bind_mount_read_only_executable(
         packaged_selinux_compat.unwrap_or(&image_selinux_compat),
         &root.join(ANDROID_SELINUX_COMPAT_PRELOAD.trim_start_matches('/')),
-        false,
     )?;
 
     // An optional package-owned init carries the minimal shared-kernel

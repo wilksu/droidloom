@@ -240,10 +240,16 @@ impl Outside {
     /// only to a mount that is nowhere to be seen, one at a time: the tree is
     /// made again from copies, and covers `root`. After this the host's root,
     /// which is nobody in there, makes no more files below `root`.
-    pub(crate) fn give_owners(&self, root: &Path) -> io::Result<()> {
+    ///
+    /// When `external_owner` is given (`external_runtime` mode), read-only
+    /// package mounts owned on disk by that ordinary host user are idmapped to
+    /// Android's `root` (`0:0`) so Android `init`, `netbpfload` and `apexd`
+    /// observe standard system-partition ownership.
+    pub(crate) fn give_owners(&self, root: &Path, external_owner: Option<u32>) -> io::Result<()> {
         let mut copies = Vec::new();
+        let mut external_idmaps: BTreeMap<(u32, u32), OwnedFd> = BTreeMap::new();
         for mount in mounts_below(&fs::read_to_string("/proc/self/mountinfo")?, root) {
-            let copied = self.copy_with_owners(&mount);
+            let copied = self.copy_with_owners(&mount, external_owner, &mut external_idmaps);
             let name = mount.path.display();
             if let Some(copy) = copied.map_err(|error| context(&format!("own {name}"), &error))? {
                 copies.push((mount.path, copy));
@@ -257,7 +263,12 @@ impl Outside {
     }
 
     /// `None` for a mount that another one covers.
-    fn copy_with_owners(&self, mount: &Mount) -> io::Result<Option<OwnedFd>> {
+    fn copy_with_owners(
+        &self,
+        mount: &Mount,
+        external_owner: Option<u32>,
+        external_idmaps: &mut BTreeMap<(u32, u32), OwnedFd>,
+    ) -> io::Result<Option<OwnedFd>> {
         let path = CString::new(mount.path.as_os_str().as_bytes())?;
         // SAFETY: zero is a valid statx, which the kernel fills.
         let mut found: libc::statx = unsafe { std::mem::zeroed() };
@@ -268,7 +279,7 @@ impl Outside {
                     libc::AT_FDCWD,
                     path.as_ptr(),
                     libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
-                    libc::STATX_TYPE,
+                    libc::STATX_TYPE | libc::STATX_UID | libc::STATX_GID,
                     &raw mut found,
                 )
             }
@@ -282,7 +293,22 @@ impl Outside {
         // host knows them by.
         let socket = u32::from(found.stx_mode) & libc::S_IFMT == libc::S_IFSOCK;
         if !socket && !WITHOUT_OWNERS.contains(&mount.filesystem.as_str()) {
-            match give_owner(&self.users, &copy) {
+            let users = if mount.read_only
+                && found.stx_uid != 0
+                && external_owner == Some(found.stx_uid)
+            {
+                let key = (found.stx_uid, found.stx_gid);
+                if !external_idmaps.contains_key(&key) {
+                    let cell_root =
+                        AndroidIds::ISOLATED.host(droidloom_denial_ipc::identity::aid::ROOT);
+                    let ns = external_root_idmap(found.stx_uid, found.stx_gid, cell_root)?;
+                    external_idmaps.insert(key, ns);
+                }
+                external_idmaps.get(&key).expect("just inserted")
+            } else {
+                &self.users
+            };
+            match give_owner(users, &copy) {
                 // Everybody may read a package's files, whoever owns them.
                 Err(error) if error.kind() == io::ErrorKind::Unsupported && mount.read_only => {}
                 result => result?,
@@ -394,6 +420,39 @@ fn give_owner(users: &impl AsRawFd, copy: &OwnedFd) -> io::Result<()> {
         )),
         result => result.map(drop),
     }
+}
+
+/// A user namespace that maps an ordinary host user's on-disk files (`uid:gid`)
+/// to Android's `root` (`cell_root`) on read-only external runtime mounts.
+fn external_root_idmap(uid: u32, gid: u32, cell_root: u32) -> io::Result<OwnedFd> {
+    let (parent_link, child_link) = SeqPacket::pair().map_err(ipc)?;
+    let child = in_child(move || {
+        end_with_parent()?;
+        // SAFETY: scalar argument; this forked child has one thread.
+        check(unsafe { libc::unshare(libc::CLONE_NEWUSER) }.into())?;
+        child_link.send_record(&[0], &[]).map_err(ipc)?;
+        let _ = child_link.receive_record();
+        Ok(())
+    })?;
+    let result: io::Result<OwnedFd> = (|| {
+        parent_link.receive_record().map_err(ipc)?;
+        fs::write(
+            format!("/proc/{child}/uid_map"),
+            format!("{uid} {cell_root} 1\n"),
+        )?;
+        fs::write(
+            format!("/proc/{child}/gid_map"),
+            format!("{gid} {cell_root} 1\n"),
+        )?;
+        Ok(OwnedFd::from(File::open(format!("/proc/{child}/ns/user"))?))
+    })();
+    drop(parent_link);
+    let status = wait(child)?;
+    let users = result?;
+    if status != 0 {
+        return Err(io::Error::other("external runtime idmap namespace failed"));
+    }
+    Ok(users)
 }
 
 /// Whether this host can isolate Android with its storage in `data`: the error
@@ -706,5 +765,99 @@ mod tests {
         for tracing in [2, 5, 7, 17, 24, 26, 27, 28, 29] {
             assert_eq!(programs >> tracing & 1, 0, "{tracing}");
         }
+    }
+
+    #[test]
+    fn external_user_owned_read_only_mounts_become_android_root_inside_cell() {
+        use std::os::unix::fs::MetadataExt;
+
+        // Real mount_setattr(MOUNT_ATTR_IDMAP) with arbitrary uid_map requires CAP_SYS_ADMIN / root.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let ext_src = temp.path().join("ext-overlay");
+        let root_dir = temp.path().join("cell-root");
+        fs::create_dir_all(&ext_src).unwrap();
+        fs::create_dir_all(&root_dir).unwrap();
+
+        let status = in_child(|| {
+            check(unsafe { libc::unshare(libc::CLONE_NEWNS) }.into())?;
+            let root_c = CString::new("/").unwrap();
+            check(
+                unsafe {
+                    libc::mount(
+                        std::ptr::null(),
+                        root_c.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_REC | libc::MS_PRIVATE,
+                        std::ptr::null(),
+                    )
+                }
+                .into(),
+            )?;
+            let ext_c = CString::new(ext_src.as_os_str().as_bytes()).unwrap();
+            let root_dir_c = CString::new(root_dir.as_os_str().as_bytes()).unwrap();
+            mount(c"tmpfs", &ext_c, libc::MS_NOSUID | libc::MS_NODEV, c"mode=0755")?;
+            mount(c"tmpfs", &root_dir_c, libc::MS_NOSUID | libc::MS_NODEV, c"mode=0755")?;
+
+            let bpf_obj = ext_src.join("netd.o");
+            fs::write(&bpf_obj, b"elf").unwrap();
+            std::os::unix::fs::chown(&ext_src, Some(1000), Some(1000)).unwrap();
+            std::os::unix::fs::chown(&bpf_obj, Some(1000), Some(1000)).unwrap();
+
+            let target_dir = root_dir.join("classpath-compat");
+            fs::create_dir_all(&target_dir).unwrap();
+            let target_c = CString::new(target_dir.as_os_str().as_bytes()).unwrap();
+            check(
+                unsafe {
+                    libc::mount(
+                        ext_c.as_ptr(),
+                        target_c.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND,
+                        std::ptr::null(),
+                    )
+                }
+                .into(),
+            )?;
+            check(
+                unsafe {
+                    libc::mount(
+                        std::ptr::null(),
+                        target_c.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
+                        std::ptr::null(),
+                    )
+                }
+                .into(),
+            )?;
+
+            let holder = Holder::start(AndroidIds::ISOLATED)?;
+            let users = OwnedFd::from(File::open(format!("/proc/{}/ns/user", holder.pid()))?);
+            let (link, _peer) = SeqPacket::pair().map_err(ipc)?;
+            let outside = Outside {
+                link,
+                users,
+                bpf: Vec::new(),
+            };
+            outside.give_owners(&root_dir, Some(1000))?;
+
+            // Enter the cell's user namespace as Android root (0:0) and verify netd.o is 0:0!
+            become_root_of(&outside.users)?;
+            let meta = fs::metadata(target_dir.join("netd.o"))?;
+            if meta.uid() != 0 || meta.gid() != 0 {
+                return Err(io::Error::other(format!(
+                    "expected 0:0 inside cell, got {}:{}",
+                    meta.uid(),
+                    meta.gid()
+                )));
+            }
+            Ok(())
+        })
+        .and_then(wait)
+        .unwrap();
+        assert_eq!(status, 0);
     }
 }
