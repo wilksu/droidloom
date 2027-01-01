@@ -39,6 +39,18 @@ const CAP_SYS_PTRACE: u32 = 19;
 const CAP_SYS_NICE: u32 = 23;
 const CAP_SYS_RESOURCE: u32 = 24;
 
+/// Pseudo-capability tag for `security.selinux` extended-attribute writes.
+///
+/// On SELinux-enabled host kernels (Fedora, Bazzite), Android's `isolated_root`
+/// user namespace lacks `CAP_MAC_ADMIN` in `init_user_ns`, so raw `fsetxattr`,
+/// `setxattr`, and `lsetxattr` calls carrying Android SELinux contexts (such as
+/// Bionic's `PropertyInit()` on `/dev/__properties__`, which bypasses
+/// `libselinux` and `libdroidloom_selinux_compat.so`) fail with `EINVAL` before
+/// Android `init` can start. Matching `libdroidloom_selinux_compat`, platform
+/// UIDs succeed as a no-op without mutating host SELinux labels.
+const SELINUX_LABEL_XATTR: u32 = u32::MAX;
+const SELINUX_XATTR_NAME: &[u8; 17] = b"security.selinux\0";
+
 /// The limits Android's init raises.
 const LIMITS: [libc::c_int; 4] = [
     libc::RLIMIT_MEMLOCK as libc::c_int,
@@ -230,8 +242,37 @@ fn make(
     request: &libc::seccomp_notif,
     trusted: &impl Fn(&Caller, u32) -> bool,
 ) -> Option<io::Result<i64>> {
-    let caller = Caller::read(proc, request.pid).ok()?;
     let number = i64::from(request.data.nr);
+    let arguments = &request.data.args;
+    if matches!(
+        number,
+        libc::SYS_setxattr | libc::SYS_lsetxattr | libc::SYS_fsetxattr
+    ) {
+        let mut name = [0u8; SELINUX_XATTR_NAME.len()];
+        read_memory(request.pid, arguments[1], &mut name).ok()?;
+        if &name != SELINUX_XATTR_NAME {
+            return None;
+        }
+        let caller = Caller::read(proc, request.pid).ok()?;
+        let allowed = trusted(&caller, SELINUX_LABEL_XATTR);
+        // SAFETY: the request's id is a readable u64.
+        if unsafe {
+            libc::ioctl(
+                listener.as_raw_fd(),
+                libc::SECCOMP_IOCTL_NOTIF_ID_VALID,
+                &raw const request.id,
+            )
+        } < 0
+        {
+            return None;
+        }
+        return Some(if allowed {
+            Ok(0)
+        } else {
+            Err(io::Error::from_raw_os_error(libc::EACCES))
+        });
+    }
+    let caller = Caller::read(proc, request.pid).ok()?;
     let needed = match number {
         libc::SYS_setrlimit => CAP_SYS_RESOURCE,
         libc::SYS_setsockopt => CAP_NET_ADMIN,
@@ -241,7 +282,6 @@ fn make(
     if !trusted(&caller, needed) {
         return None;
     }
-    let arguments = &request.data.args;
     let call = match number {
         libc::SYS_setrlimit => {
             let mut limit = [0u64; 2];
@@ -487,6 +527,11 @@ impl Caller {
 
 /// Android's root and core services, with the capability the call needs.
 fn trusted(ids: AndroidIds, caller: &Caller, needed: u32) -> bool {
+    if needed == SELINUX_LABEL_XATTR {
+        return ids
+            .android(caller.uid)
+            .is_some_and(|user| user <= aid::NOBODY);
+    }
     // An app can have every capability in a user namespace of its own, but no
     // other user.
     [aid::ROOT, aid::SYSTEM, aid::AUDIOSERVER, aid::CAMERASERVER]
@@ -834,6 +879,150 @@ mod tests {
             &caller(0, nice),
             CAP_SYS_RESOURCE
         ));
+        // Platform daemons (0..=aid::NOBODY) may issue no-op security.selinux
+        // xattr writes without capabilities; app UIDs and host users outside
+        // the cell may not.
+        for ids in [AndroidIds::HOST, AndroidIds::ISOLATED] {
+            for user in [aid::ROOT, aid::SYSTEM, 2000, aid::NOBODY] {
+                assert!(
+                    trusted(ids, &caller(ids.host(user), 0), SELINUX_LABEL_XATTR),
+                    "{user}"
+                );
+            }
+            for user in [10_000, 10_123, 99_000, 1_010_123] {
+                assert!(
+                    !trusted(ids, &caller(ids.host(user), u64::MAX), SELINUX_LABEL_XATTR),
+                    "{user}"
+                );
+            }
+        }
+        assert!(!trusted(
+            AndroidIds::ISOLATED,
+            &host,
+            SELINUX_LABEL_XATTR
+        ));
+    }
+
+    #[test]
+    fn selinux_xattrs_are_noops_while_other_xattrs_reach_kernel() {
+        if !in_child("selinux_xattrs_are_noops_while_other_xattrs_reach_kernel") {
+            return;
+        }
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("prop_serial");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let context = c"u:object_r:properties_serial:s0";
+        let user_attr = c"user.droidloom_test";
+        let user_val = b"ok";
+
+        // Trusted platform caller: security.selinux succeeds as a no-op across
+        // fsetxattr, setxattr, and lsetxattr, while user.* continues to kernel.
+        under_filter(
+            |_, _| true,
+            || {
+                check(unsafe {
+                    libc::fsetxattr(
+                        file.as_raw_fd(),
+                        c"security.selinux".as_ptr(),
+                        context.as_ptr().cast(),
+                        context.to_bytes_with_nul().len(),
+                        0,
+                    )
+                    .into()
+                })
+                .unwrap();
+                check(unsafe {
+                    libc::setxattr(
+                        c_path.as_ptr(),
+                        c"security.selinux".as_ptr(),
+                        context.as_ptr().cast(),
+                        context.to_bytes_with_nul().len(),
+                        0,
+                    )
+                    .into()
+                })
+                .unwrap();
+                check(unsafe {
+                    libc::lsetxattr(
+                        c_path.as_ptr(),
+                        c"security.selinux".as_ptr(),
+                        context.as_ptr().cast(),
+                        context.to_bytes_with_nul().len(),
+                        0,
+                    )
+                    .into()
+                })
+                .unwrap();
+
+                // Non-SELinux xattr continues to the real kernel.
+                let bad_fd = check(unsafe {
+                    libc::fsetxattr(
+                        -1,
+                        user_attr.as_ptr(),
+                        user_val.as_ptr().cast(),
+                        user_val.len(),
+                        0,
+                    )
+                    .into()
+                });
+                assert_eq!(bad_fd.unwrap_err().raw_os_error(), Some(libc::EBADF));
+
+                check(unsafe {
+                    libc::fsetxattr(
+                        file.as_raw_fd(),
+                        user_attr.as_ptr(),
+                        user_val.as_ptr().cast(),
+                        user_val.len(),
+                        0,
+                    )
+                    .into()
+                })
+                .unwrap();
+                let mut read_back = [0u8; 8];
+                let len = unsafe {
+                    libc::fgetxattr(
+                        file.as_raw_fd(),
+                        user_attr.as_ptr(),
+                        read_back.as_mut_ptr().cast(),
+                        read_back.len(),
+                    )
+                };
+                assert_eq!(len, user_val.len() as isize);
+                assert_eq!(&read_back[..user_val.len()], user_val);
+            },
+        );
+    }
+
+    #[test]
+    fn untrusted_caller_is_denied_selinux_xattr() {
+        if !in_child("untrusted_caller_is_denied_selinux_xattr") {
+            return;
+        }
+        let context = c"u:object_r:app_data_file:s0";
+        under_filter(
+            |_, _| false,
+            || {
+                let err = check(unsafe {
+                    libc::fsetxattr(
+                        -1,
+                        c"security.selinux".as_ptr(),
+                        context.as_ptr().cast(),
+                        context.to_bytes_with_nul().len(),
+                        0,
+                    )
+                    .into()
+                })
+                .unwrap_err();
+                assert_eq!(err.raw_os_error(), Some(libc::EACCES));
+            },
+        );
     }
 
     #[test]

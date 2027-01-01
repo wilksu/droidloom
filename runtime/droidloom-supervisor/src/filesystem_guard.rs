@@ -71,11 +71,14 @@ fn abi_policy(ioctl: u32, mount: u32, quota: u32) -> Vec<libc::sock_filter> {
 /// The calls `host_calls` makes, before `policy`'s own.
 fn with_host_calls(mut policy: Vec<libc::sock_filter>) -> Vec<libc::sock_filter> {
     let calls = [
-        ins(JEQ, 4, 0, libc::SYS_process_madvise as u32),
-        ins(JEQ, 3, 0, libc::SYS_mlock as u32),
-        ins(JEQ, 2, 0, libc::SYS_mlock2 as u32),
-        ins(JEQ, 1, 0, libc::SYS_mlockall as u32),
-        ins(JEQ, 0, 1, libc::SYS_setrlimit as u32),
+        ins(JEQ, 7, 0, libc::SYS_process_madvise as u32),
+        ins(JEQ, 6, 0, libc::SYS_mlock as u32),
+        ins(JEQ, 5, 0, libc::SYS_mlock2 as u32),
+        ins(JEQ, 4, 0, libc::SYS_mlockall as u32),
+        ins(JEQ, 3, 0, libc::SYS_setrlimit as u32),
+        ins(JEQ, 2, 0, libc::SYS_setxattr as u32),
+        ins(JEQ, 1, 0, libc::SYS_lsetxattr as u32),
+        ins(JEQ, 0, 1, libc::SYS_fsetxattr as u32),
         ins(RET, 0, 0, NOTIFY),
         // Thread 0 is the caller, which may always leave realtime.
         ins(JEQ, 0, 8, libc::SYS_sched_setscheduler as u32),
@@ -236,6 +239,9 @@ mod tests {
         assert_eq!(evaluate(&code, option, [3, 6, 33, 0, 4, 0]), ALLOW);
         let limit = libc::SYS_setrlimit as u32;
         assert_eq!(evaluate(&code, limit, [7, 0, 0, 0, 0, 0]), NOTIFY);
+        for xattr in [libc::SYS_setxattr, libc::SYS_lsetxattr, libc::SYS_fsetxattr] {
+            assert_eq!(evaluate(&code, xattr as u32, [0; 6]), NOTIFY);
+        }
         let (reset, normal) = (libc::SCHED_RESET_ON_FORK as u64, libc::SCHED_OTHER as u64);
         for realtime in [libc::SCHED_FIFO as u64, libc::SCHED_RR as u64] {
             for (thread, policy) in [(0, realtime), (0, realtime | reset), (1234, realtime)] {
