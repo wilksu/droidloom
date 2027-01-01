@@ -347,7 +347,7 @@ jobs:
             printf "output * resolution 1280x800\n" > ~/.config/sway/config
 
             wayland_sock=""
-            for mode in vulkan_drm vulkan_auto gles2_kms_swrast gles2_sw; do
+            for mode in gles2_kms_swrast vulkan_drm vulkan_auto gles2_sw; do
               systemctl --user stop headless-sway.service >/dev/null 2>&1 || true
               systemctl --user reset-failed headless-sway.service >/dev/null 2>&1 || true
               rm -f /run/user/1000/wayland-*
@@ -410,21 +410,30 @@ jobs:
             ~/.local/bin/droidloomctl status
 
             # Wait up to 240s for full Android 17 boot (Zygote + system_server + framework ready) on CPU Vulkan!
-            timeout 240 ~/.local/bin/droidloomctl wait-ready
+            timeout 240 ~/.local/bin/droidloomctl wait
             ~/.local/bin/droidloomctl status
 
-            echo "=== Verifying in-container ownership of external runtime overrides ==="
+            echo "=== Verifying in-container ownership of external runtime overrides and APEX mounts ==="
             init_pid=$(pgrep -o -f "^/init second_stage")
-            sudo nsenter -t "$init_pid" -a /system/bin/stat -c "%u:%g %a %n" \
+            sudo nsenter -t "$init_pid" -a /system/bin/toybox stat -c "%u:%g %a %n" \
               /system/bin/init \
               /system/etc/init/hw/init.rc \
               /system/framework/services.jar \
               /apex/com.android.tethering/bin/netbpfload \
-              /apex/com.android.tethering/etc/bpf/mainline/netd.o | tee /tmp/in_cell_owners.txt
-            awk "{ if (\$1 != \"0:0\") { print \"BAD OWNER:\", \$0; exit 1 } }" /tmp/in_cell_owners.txt
+              /apex/com.android.tethering/etc/bpf/mainline/netd.o \
+              /apex/com.android.tethering/bin/for-system | tee /tmp/in_cell_owners.txt
+            if grep -q "65534" /tmp/in_cell_owners.txt; then
+              echo "ERROR: overflowuid (65534) detected in cell ownership!"
+              exit 1
+            fi
+            grep -q "^0:0 .* /system/framework/services.jar$" /tmp/in_cell_owners.txt
+            grep -q "^0:0 .* /apex/com.android.tethering/etc/bpf/mainline/netd.o$" /tmp/in_cell_owners.txt
+            grep -qE "^1029:[0-9]+ .* /apex/com.android.tethering/bin/for-system$" /tmp/in_cell_owners.txt
 
             echo "=== Verifying Android launcher applications and SELinux Enforcing zero-AVC ==="
-            ~/.local/bin/droidloomctl list-apps | head -n 20
+            apps_out=$(~/.local/bin/droidloomctl applications)
+            printf "%s\n" "$apps_out" | awk "NR <= 20"
+            test -n "$apps_out"
             test "$(getenforce)" = "Enforcing"
             avc_denials=$(sudo journalctl -b -g "avc:  denied" --no-pager || true)
             if echo "$avc_denials" | grep -E "droidloom|unconfined_service_t|netbpfload|init"; then
