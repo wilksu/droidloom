@@ -294,6 +294,7 @@ impl Outside {
         let socket = u32::from(found.stx_mode) & libc::S_IFMT == libc::S_IFSOCK;
         if !socket && !WITHOUT_OWNERS.contains(&mount.filesystem.as_str()) {
             let users = if mount.read_only
+                && !mount.is_android_image()
                 && found.stx_uid != 0
                 && external_owner == Some(found.stx_uid)
             {
@@ -498,7 +499,18 @@ pub fn check_host(data: &Path) -> io::Result<()> {
 struct Mount {
     path: PathBuf,
     filesystem: String,
+    source: String,
     read_only: bool,
+}
+
+impl Mount {
+    /// Loop-mounted Android partition / APEX payload images (such as
+    /// `/apex/com.android.tethering`, whose root inode is owned by `AID_SYSTEM`
+    /// = `1000` and `bin/for-system` by `AID_CLAT` = `1029`) and GApps overlays
+    /// already carry Android UIDs on disk, even when `1000` matches `host_uid`.
+    fn is_android_image(&self) -> bool {
+        self.source.starts_with("/dev/loop") || self.filesystem == "overlay"
+    }
 }
 
 /// One for each place, the last where several are stacked, and none before the
@@ -507,12 +519,14 @@ fn mounts_below(mountinfo: &str, root: &Path) -> Vec<Mount> {
     let mounts: BTreeMap<PathBuf, Mount> = mountinfo
         .lines()
         .filter_map(|line| {
-            let (mount, filesystem) = line.split_once(" - ")?;
+            let (mount, tail) = line.split_once(" - ")?;
             let fields: Vec<&str> = mount.split(' ').collect();
+            let mut tail = tail.split(' ');
             let path = PathBuf::from(unescape(fields.get(4)?));
             let mount = Mount {
                 path: path.clone(),
-                filesystem: filesystem.split(' ').next()?.to_owned(),
+                filesystem: tail.next()?.to_owned(),
+                source: unescape(tail.next()?).to_string_lossy().into_owned(),
                 read_only: fields[5].split(',').any(|option| option == "ro"),
             };
             path.starts_with(root).then_some((path, mount))
@@ -734,26 +748,47 @@ mod tests {
 31 30 7:1 /system /run/cell/root/system ro,nosuid - erofs /dev/loop1 ro
 32 31 8:1 /usr/lib/a.rc /run/cell/root/system/a.rc ro - ext4 /dev/sda1 rw
 33 31 0:31 /b.rc /run/cell/root/system/a.rc rw - tmpfs tmpfs rw
+35 30 7:14 / /run/cell/root/apex/com.android.tethering ro,nodev - ext4 /dev/loop14 ro
+38 35 0:35 /home/u/.local/share/droidloom/netd.o /run/cell/root/apex/com.android.tethering/etc/bpf/mainline/netd.o ro,nosuid,nodev - btrfs /dev/vda3 rw
 30 20 0:30 / /run/cell/root rw,nosuid shared:3 - tmpfs tmpfs rw
 34 30 0:32 / /run/cell/root/proc rw - proc proc rw
 36 30 8:1 /var/data /run/cell/root/data/a\\040b rw - ext4 /dev/sda1 rw
 37 20 0:33 / /run/cell/rootless rw - tmpfs tmpfs rw
 ";
         let expected = [
-            ("", "tmpfs", false),
-            ("/data/a b", "ext4", false),
-            ("/proc", "proc", false),
-            ("/system", "erofs", true),
-            ("/system/a.rc", "tmpfs", false),
+            ("", "tmpfs", "tmpfs", false, false),
+            (
+                "/apex/com.android.tethering",
+                "ext4",
+                "/dev/loop14",
+                true,
+                true,
+            ),
+            (
+                "/apex/com.android.tethering/etc/bpf/mainline/netd.o",
+                "btrfs",
+                "/dev/vda3",
+                true,
+                false,
+            ),
+            ("/data/a b", "ext4", "/dev/sda1", false, false),
+            ("/proc", "proc", "proc", false, false),
+            ("/system", "erofs", "/dev/loop1", true, true),
+            ("/system/a.rc", "tmpfs", "tmpfs", false, false),
         ];
+        let parsed = mounts_below(mountinfo, Path::new("/run/cell/root"));
         assert_eq!(
-            mounts_below(mountinfo, Path::new("/run/cell/root")),
-            expected.map(|(path, filesystem, read_only)| Mount {
+            parsed,
+            expected.map(|(path, filesystem, source, read_only, _)| Mount {
                 path: format!("/run/cell/root{path}").into(),
                 filesystem: filesystem.to_owned(),
+                source: source.to_owned(),
                 read_only,
             })
         );
+        for (mount, (_, _, _, _, is_image)) in parsed.iter().zip(expected) {
+            assert_eq!(mount.is_android_image(), is_image, "{mount:?}");
+        }
     }
 
     #[test]
