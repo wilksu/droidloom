@@ -245,8 +245,12 @@ jobs:
             test "$(getenforce)" = "Enforcing"
             df -T /
             if [ ! -L /home ]; then
+              cd /
               sudo mkdir -p /var/home
               sudo cp -a /home/. /var/home/
+              if mountpoint -q /home; then
+                sudo umount -l /home
+              fi
               sudo rm -rf /home
               sudo ln -s var/home /home
               sudo restorecon -Rv /home /var/home >/dev/null
