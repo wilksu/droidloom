@@ -104,12 +104,7 @@ jobs:
           set -euo pipefail
           sudo chmod 666 /dev/kvm
 
-          if [ -d /mnt ] && [ "$(df --output=avail /mnt | tail -n1)" -gt 20000000 ]; then
-            vm_dir=$(sudo mktemp -d /mnt/fedora-e2e-XXXXXX)
-            sudo chown "$USER:$USER" "$vm_dir"
-          else
-            vm_dir=$(mktemp -d "${RUNNER_TEMP}/fedora-e2e-XXXXXX")
-          fi
+          vm_dir=$(mktemp -d "${RUNNER_TEMP}/fedora-e2e-XXXXXX")
           echo "Using VM workspace: $vm_dir"
           df -h "$vm_dir"
 
@@ -121,10 +116,28 @@ jobs:
           }
           trap cleanup_vm EXIT
 
-          echo "=== Downloading Fedora 45 Cloud Base qcow2 ==="
-          curl -fsSL --retry 3 -o "$vm_dir/fedora-base.qcow2" \
-            https://download.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2
+          echo "=== Downloading Fedora 45 Cloud Base qcow2 from CloudFront CDN ==="
+          if ! curl -fsSL --retry 2 --max-time 180 -o "$vm_dir/fedora-base.qcow2" \
+            https://d2lzkl7pfhq30w.cloudfront.net/pub/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2; then
+            curl -fsSL --retry 2 --max-time 300 -o "$vm_dir/fedora-base.qcow2" \
+              https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2
+          fi
           qemu-img create -f qcow2 -F qcow2 -b "$vm_dir/fedora-base.qcow2" "$vm_dir/fedora-disk.qcow2" 30G
+
+          echo "=== Pre-fetching upstream 0.1.0-75 Android images and Teto on host runner ==="
+          mkdir -p "$vm_dir/upstream"
+          rel_json=$(curl -fsSL https://api.github.com/repos/denialwm/droidloom/releases/tags/packages)
+          img_url="https://github.com/denialwm/droidloom/releases/download/packages/droidloom-image-0.1.0-75-x86_64.pkg.tar.zst"
+          curl -fsSL --retry 3 -o "$vm_dir/upstream/droidloom-image-0.1.0-75-x86_64.pkg.tar.zst" "$img_url"
+          base_ver=$(tar --zstd -xOf "$vm_dir/upstream/droidloom-image-0.1.0-75-x86_64.pkg.tar.zst" .PKGINFO | awk -F' = ' '$1 == "depend" && $2 ~ /^droidloom-base=/ { sub(/^droidloom-base=/, "", $2); print $2; exit }')
+          base_ver=${base_ver:-0.1.0-75}
+          echo "Resolved required droidloom-base version: $base_ver"
+          curl -fsSL --retry 3 -o "$vm_dir/upstream/droidloom-base-${base_ver}-x86_64.pkg.tar.zst" \
+            "https://github.com/denialwm/droidloom/releases/download/packages/droidloom-base-${base_ver}-x86_64.pkg.tar.zst"
+          teto_name=$(echo "$rel_json" | jq -r '[.assets[].name | select(startswith("teto-") and endswith("-x86_64.tar.zst"))] | last')
+          curl -fsSL --retry 3 -o "$vm_dir/upstream/${teto_name}" \
+            "https://github.com/denialwm/droidloom/releases/download/packages/${teto_name}"
+          ls -lh "$vm_dir/upstream"
 
           ssh-keygen -t ed25519 -N "" -f "$vm_dir/id_ed25519" -q
           pubkey=$(cat "$vm_dir/id_ed25519.pub")
@@ -161,7 +174,7 @@ jobs:
               -pidfile "$vm_dir/qemu.pid"
           }
 
-          ssh_opts=(-i "$vm_dir/id_ed25519" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -p 2222)
+          ssh_opts=(-i "$vm_dir/id_ed25519" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -p 2222)
           wait_ssh() {
             for i in $(seq 1 60); do
               if ssh "${ssh_opts[@]}" fedora@127.0.0.1 "true" >/dev/null 2>&1; then
@@ -176,28 +189,29 @@ jobs:
 
           boot_vm
           wait_ssh
+          echo "=== Fedora 45 VM SSH is online ==="
 
           echo "=== Installing Fedora packages, Wayland compositor, and kernel modules ==="
           needs_reboot=$(ssh "${ssh_opts[@]}" fedora@127.0.0.1 '
             set -euo pipefail
             if ! sudo modprobe virtio_gpu 2>/dev/null || ! sudo modprobe erofs 2>/dev/null; then
-              if ! sudo dnf install -y -q "kernel-modules-$(uname -r)" "kernel-modules-extra-$(uname -r)" 2>/dev/null; then
-                sudo dnf upgrade -y -q kernel-core
-                sudo dnf install -y -q kernel-modules kernel-modules-extra
+              if ! sudo dnf install -y -q --setopt=install_weak_deps=False "kernel-modules-$(uname -r)" "kernel-modules-extra-$(uname -r)" 2>/dev/null; then
+                sudo dnf upgrade -y -q --setopt=install_weak_deps=False kernel-core
+                sudo dnf install -y -q --setopt=install_weak_deps=False kernel-modules kernel-modules-extra
                 echo "REBOOT_REQUIRED"
               fi
             fi
           ')
           if echo "$needs_reboot" | grep -q "REBOOT_REQUIRED"; then
             echo "Kernel upgraded to match available kernel-modules; rebooting Fedora VM..."
-            ssh "${ssh_opts[@]}" fedora@127.0.0.1 "sudo systemctl reboot" || true
-            sleep 8
+            ssh "${ssh_opts[@]}" fedora@127.0.0.1 "nohup sudo systemctl reboot >/dev/null 2>&1 &" || true
+            sleep 10
             wait_ssh
           fi
 
           ssh "${ssh_opts[@]}" fedora@127.0.0.1 '
             set -euo pipefail
-            sudo dnf install -y -q \
+            sudo dnf install -y -q --setopt=install_weak_deps=False \
               sway \
               wayland-utils \
               mesa-dri-drivers \
@@ -244,25 +258,29 @@ jobs:
           rpm_file=$(ls dist/split/droidloom-host-shim-*.fedora.x86_64.rpm)
           client_file=$(ls dist/split/droidloom-client-*-x86_64.tar.zst)
           scp -i "$vm_dir/id_ed25519" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P 2222 \
-            "$rpm_file" "$client_file" fedora@127.0.0.1:/tmp/
+            "$rpm_file" "$client_file" "$vm_dir/upstream/"* fedora@127.0.0.1:/tmp/
 
           echo "=== Installing droidloom-host-shim RPM and strictly validating SELinux CIL ==="
           ssh "${ssh_opts[@]}" fedora@127.0.0.1 '
             set -euo pipefail
-            sudo dnf install -y /tmp/droidloom-host-shim-*.fedora.x86_64.rpm
+            sudo dnf install -y --setopt=install_weak_deps=False /tmp/droidloom-host-shim-*.fedora.x86_64.rpm
             # Strictly install CIL without `|| true` so any SELinux policy error fails CI!
             sudo semodule -X 200 -i /usr/share/selinux/packages/droidloom.cil
             sudo semodule -l | grep -qx droidloom
             test "$(getenforce)" = "Enforcing"
           '
 
-          echo "=== Bootstrapping droidloom-client and pulling upstream 0.1.0-75 Android images + Teto as UID 1000 ==="
+          echo "=== Bootstrapping droidloom-client and importing upstream 0.1.0-75 Android images + Teto as UID 1000 ==="
           ssh "${ssh_opts[@]}" fedora@127.0.0.1 '
             set -euo pipefail
             test "$(id -u)" = "1000"
             /usr/bin/droidloomctl bootstrap /tmp/droidloom-client-*-x86_64.tar.zst
-            ~/.local/bin/droidloomctl runtime pull --with-teto
+            ~/.local/bin/droidloomctl runtime import \
+              /tmp/droidloom-base-*.pkg.tar.zst \
+              /tmp/droidloom-image-*.pkg.tar.zst \
+              /tmp/teto-*.tar.zst
             ~/.local/bin/droidloomctl runtime status
+            rm -f /tmp/droidloom-base-*.pkg.tar.zst /tmp/droidloom-image-*.pkg.tar.zst /tmp/teto-*.tar.zst
             ls -laZ ~/.local/share/droidloom/overlay/current/runtime/compat/classpath-compat/bpf/netd.o
           '
 
