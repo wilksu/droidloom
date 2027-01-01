@@ -836,6 +836,7 @@ mod tests {
 
             let holder = Holder::start(AndroidIds::ISOLATED)?;
             let users = OwnedFd::from(File::open(format!("/proc/{}/ns/user", holder.pid()))?);
+            drop(holder);
             let (link, _peer) = SeqPacket::pair().map_err(ipc)?;
             let outside = Outside {
                 link,
