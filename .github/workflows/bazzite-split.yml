@@ -285,7 +285,7 @@ jobs:
               /tmp/teto-*.tar.zst
             ~/.local/bin/droidloomctl runtime status
             rm -f /tmp/droidloom-base-*.pkg.tar.zst /tmp/droidloom-image-*.pkg.tar.zst /tmp/teto-*.tar.zst
-            ls -laZ ~/.local/share/droidloom/overlay/current/runtime/compat/classpath-compat/bpf/netd.o
+            ls -laZ ~/.local/share/droidloom/overlay/current/usr/lib/droidloom/runtime/compat/classpath-compat/bpf/netd.o
           '
 
           echo "=== Configuring cell.json for headless QEMU virtio-gpu + lavapipe GPU forwarding ==="
