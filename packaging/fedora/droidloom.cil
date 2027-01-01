@@ -22,3 +22,12 @@
 (allow unconfined_service_t home_bin_t (dir (getattr search open read lock ioctl mounton)))
 (allow unconfined_service_t home_bin_t (file (getattr open read lock ioctl map execute execute_no_trans execmod mounton)))
 (allow unconfined_service_t home_bin_t (lnk_file (getattr read)))
+; Fedora / Bazzite container-selinux labels ~/.local/share/.../usr/... as container_ro_file_t.
+(optional droidloom_container_home_files
+  (allow unconfined_service_t container_ro_file_t (dir (getattr search open read lock ioctl mounton)))
+  (allow unconfined_service_t container_ro_file_t (file (getattr open read lock ioctl map execute execute_no_trans execmod mounton)))
+  (allow unconfined_service_t container_ro_file_t (lnk_file (getattr read)))
+  (allow unconfined_service_t container_file_t (dir (getattr search open read lock ioctl mounton)))
+  (allow unconfined_service_t container_file_t (file (getattr open read lock ioctl map execute execute_no_trans execmod mounton)))
+  (allow unconfined_service_t container_file_t (lnk_file (getattr read)))
+)

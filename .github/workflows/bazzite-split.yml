@@ -337,6 +337,7 @@ jobs:
             set -euo pipefail
             export XDG_RUNTIME_DIR=/run/user/1000
             export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+            sudo chmod 0666 /dev/dri/card* /dev/dri/renderD*
             render_node=$(ls /dev/dri/renderD* | head -n1)
 
             sudo sysctl -w kernel.dmesg_restrict=0 >/dev/null
@@ -344,28 +345,64 @@ jobs:
 
             mkdir -p ~/.config/sway
             printf "output * resolution 1280x800\n" > ~/.config/sway/config
-            systemd-run --user --unit=headless-sway \
-              --setenv=WLR_BACKENDS=headless \
-              --setenv=WLR_RENDERER=gles2 \
-              --setenv=WLR_RENDER_DRM_DEVICE="$render_node" \
-              --setenv=WLR_LIBINPUT_NO_DEVICES=1 \
-              sway -c ~/.config/sway/config
 
             wayland_sock=""
-            for i in $(seq 1 30); do
-              wayland_sock=$(ls /run/user/1000/wayland-* 2>/dev/null | grep -v "\.lock$" | head -n1 || true)
-              if [ -n "$wayland_sock" ]; then
-                break
-              fi
-              sleep 1
+            for mode in vulkan_drm vulkan_auto gles2_kms_swrast gles2_sw; do
+              systemctl --user stop headless-sway.service >/dev/null 2>&1 || true
+              systemctl --user reset-failed headless-sway.service >/dev/null 2>&1 || true
+              rm -f /run/user/1000/wayland-*
+              case "$mode" in
+                vulkan_drm)
+                  systemd-run --user --unit=headless-sway \
+                    --setenv=WLR_BACKENDS=headless \
+                    --setenv=WLR_RENDERER=vulkan \
+                    --setenv=WLR_RENDER_DRM_DEVICE="$render_node" \
+                    --setenv=WLR_LIBINPUT_NO_DEVICES=1 \
+                    sway -c ~/.config/sway/config
+                  ;;
+                vulkan_auto)
+                  systemd-run --user --unit=headless-sway \
+                    --setenv=WLR_BACKENDS=headless \
+                    --setenv=WLR_RENDERER=vulkan \
+                    --setenv=WLR_LIBINPUT_NO_DEVICES=1 \
+                    sway -c ~/.config/sway/config
+                  ;;
+                gles2_kms_swrast)
+                  systemd-run --user --unit=headless-sway \
+                    --setenv=WLR_BACKENDS=headless \
+                    --setenv=WLR_RENDERER=gles2 \
+                    --setenv=WLR_RENDER_DRM_DEVICE="$render_node" \
+                    --setenv=MESA_LOADER_DRIVER_OVERRIDE=kms_swrast \
+                    --setenv=WLR_LIBINPUT_NO_DEVICES=1 \
+                    sway -c ~/.config/sway/config
+                  ;;
+                gles2_sw)
+                  systemd-run --user --unit=headless-sway \
+                    --setenv=WLR_BACKENDS=headless \
+                    --setenv=WLR_RENDERER=gles2 \
+                    --setenv=LIBGL_ALWAYS_SOFTWARE=1 \
+                    --setenv=WLR_LIBINPUT_NO_DEVICES=1 \
+                    sway -c ~/.config/sway/config
+                  ;;
+              esac
+              for i in $(seq 1 10); do
+                cand=$(ls /run/user/1000/wayland-* 2>/dev/null | grep -v "\.lock$" | head -n1 || true)
+                if [ -n "$cand" ] && WAYLAND_DISPLAY=$(basename "$cand") wayland-info 2>/dev/null | grep -q "zwp_linux_dmabuf_v1"; then
+                  wayland_sock="$cand"
+                  echo "Headless Sway started in mode=$mode on $(basename "$wayland_sock")"
+                  break 2
+                fi
+                sleep 1
+              done
+              echo "Mode $mode did not expose zwp_linux_dmabuf_v1; trying next..."
+              journalctl --user -u headless-sway -n 25 --no-pager || true
             done
+
             if [ -z "$wayland_sock" ]; then
-              echo "Headless sway failed to create Wayland socket!"
-              journalctl --user -u headless-sway --no-pager || true
+              echo "Headless sway failed to expose zwp_linux_dmabuf_v1 in all modes!"
               exit 1
             fi
             export WAYLAND_DISPLAY=$(basename "$wayland_sock")
-            echo "Headless Wayland active on WAYLAND_DISPLAY=$WAYLAND_DISPLAY"
             wayland-info | grep -E "zwp_linux_dmabuf_v1|wp_fractional_scale_manager_v1|wp_viewporter"
             systemctl --user set-environment "WAYLAND_DISPLAY=$WAYLAND_DISPLAY" "XDG_SESSION_TYPE=wayland"
 
