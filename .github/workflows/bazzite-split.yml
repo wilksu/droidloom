@@ -53,6 +53,18 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Cache Cargo registry and target build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: bazzite-split-cargo-${{ runner.os }}-1.93.0-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            bazzite-split-cargo-${{ runner.os }}-1.93.0-
+
       - name: Run unit and kernel idmap tests for split runtime
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
@@ -60,7 +72,7 @@ jobs:
           cargo test --locked -j 2 -p droidloom-package-support -p droidloom-package
           cargo test --locked -j 2 -p droidloom-supervisor --lib -- --skip storage_backup::tests::walk_
           test_bin=$(cargo test --locked -j 2 -p droidloom-supervisor --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable' | head -n1)
-          sudo "$test_bin" isolated_root::tests::external_user_owned_read_only_mounts_become_android_root_inside_cell --exact --nocapture --test-threads=1
+          sudo timeout 30 "$test_bin" isolated_root::tests::external_user_owned_read_only_mounts_become_android_root_inside_cell --exact --nocapture --test-threads=1
 
       - name: Build droidloom-host-shim RPM and droidloom-client archive
         run: |

@@ -426,7 +426,11 @@ fn give_owner(users: &impl AsRawFd, copy: &OwnedFd) -> io::Result<()> {
 /// to Android's `root` (`cell_root`) on read-only external runtime mounts.
 fn external_root_idmap(uid: u32, gid: u32, cell_root: u32) -> io::Result<OwnedFd> {
     let (parent_link, child_link) = SeqPacket::pair().map_err(ipc)?;
+    let parent_fd = parent_link.as_fd().as_raw_fd();
     let child = in_child(move || {
+        // SAFETY: close the inherited parent socket copy so dropping
+        // `parent_link` in the parent immediately signals PeerClosed.
+        unsafe { libc::close(parent_fd) };
         end_with_parent()?;
         // SAFETY: scalar argument; this forked child has one thread.
         check(unsafe { libc::unshare(libc::CLONE_NEWUSER) }.into())?;
@@ -436,6 +440,7 @@ fn external_root_idmap(uid: u32, gid: u32, cell_root: u32) -> io::Result<OwnedFd
     })?;
     let result: io::Result<OwnedFd> = (|| {
         parent_link.receive_record().map_err(ipc)?;
+        let _ = fs::write(format!("/proc/{child}/setgroups"), "deny\n");
         fs::write(
             format!("/proc/{child}/uid_map"),
             format!("{uid} {cell_root} 1\n"),
@@ -764,6 +769,18 @@ mod tests {
         // RAW_TRACEPOINT_WRITABLE, TRACING, STRUCT_OPS, EXT and LSM.
         for tracing in [2, 5, 7, 17, 24, 26, 27, 28, 29] {
             assert_eq!(programs >> tracing & 1, 0, "{tracing}");
+        }
+    }
+
+    #[test]
+    fn external_root_idmap_reaps_helper_child_without_blocking() {
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        match external_root_idmap(uid, gid, uid) {
+            Ok(fd) => assert!(fd.as_raw_fd() >= 0),
+            // Environments where AppArmor/seccomp blocks unprivileged CLONE_NEWUSER.
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(error) => panic!("unexpected external_root_idmap error: {error}"),
         }
     }
 
