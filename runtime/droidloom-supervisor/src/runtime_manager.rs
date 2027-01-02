@@ -533,13 +533,37 @@ pub fn activate_client_integration(root: &Path) -> Result<(), String> {
     .map_err(|e| format!("cannot write environment.d config: {e}"))?;
 
     let apps_src = current_client.join("share/applications");
+    let apps_dst = data_home.join("applications");
     if apps_src.is_dir() {
-        let apps_dst = data_home.join("applications");
         fs::create_dir_all(&apps_dst).map_err(|e| e.to_string())?;
         for entry in fs::read_dir(&apps_src).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             if entry.path().is_file() {
-                fs::copy(entry.path(), apps_dst.join(entry.file_name()))
+                let dst = apps_dst.join(entry.file_name());
+                if entry.file_name() == "org.droidloom.Droidloom.desktop" {
+                    let text = fs::read_to_string(entry.path()).map_err(|e| e.to_string())?;
+                    let gui_exec = local_bin.join("droidloom-gui");
+                    let rewritten = text.replace(
+                        "Exec=droidloom-gui\n",
+                        &format!("Exec={}\n", gui_exec.display()),
+                    );
+                    fs::write(&dst, rewritten).map_err(|e| e.to_string())?;
+                } else {
+                    fs::copy(entry.path(), &dst).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+    let kio_src = current_client.join("share/kio/servicemenus");
+    if kio_src.is_dir() {
+        let kio_dst = data_home.join("kio/servicemenus");
+        fs::create_dir_all(&kio_dst).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(&kio_src).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.path().is_file() {
+                let dst = kio_dst.join(entry.file_name());
+                fs::copy(entry.path(), &dst).map_err(|e| e.to_string())?;
+                fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))
                     .map_err(|e| e.to_string())?;
             }
         }
@@ -550,6 +574,21 @@ pub fn activate_client_integration(root: &Path) -> Result<(), String> {
         fs::create_dir_all(&dir_dst).map_err(|e| e.to_string())?;
         fs::copy(&dir_src, dir_dst.join("droidloom.directory")).map_err(|e| e.to_string())?;
     }
+
+    // Best-effort refresh of XDG desktop MIME database and KDE Plasma service menu cache
+    // so right-click "Install in Android" appears immediately in Dolphin / GNOME Files.
+    if apps_dst.is_dir() {
+        let _ = Command::new("update-desktop-database")
+            .arg(&apps_dst)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let _ = Command::new("kbuildsycoca6")
+        .arg("--noincremental")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 
     // Best-effort user systemd reload when inside an active user session.
     let _ = Command::new("systemctl")

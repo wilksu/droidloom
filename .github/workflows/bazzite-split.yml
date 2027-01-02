@@ -22,7 +22,7 @@ permissions:
 jobs:
   build-split:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v5
 
@@ -33,11 +33,13 @@ jobs:
             pkg-config \
             libwayland-dev \
             libxkbcommon-dev \
+            libfontconfig-dev \
             libpipewire-0.3-dev \
             libclang-dev \
             libdrm-dev \
             libgbm-dev \
             glslang-tools \
+            desktop-file-utils \
             rpm \
             libarchive-tools \
             zstd \
@@ -46,9 +48,10 @@ jobs:
             cloud-image-utils \
             openssh-client
 
-      - name: Install pinned Rust toolchain
+      - name: Install pinned Rust toolchains
         run: |
           rustup toolchain install 1.93.0 --profile minimal
+          rustup toolchain install 1.98.0 --profile minimal
           rustup default 1.93.0
           rustc --version
           cargo --version
@@ -60,9 +63,11 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
+            ~/.cache/droidloom-gui/
             target/
-          key: bazzite-split-cargo-${{ runner.os }}-1.93.0-${{ hashFiles('**/Cargo.lock') }}
+          key: bazzite-split-cargo-${{ runner.os }}-1.93-1.98-${{ hashFiles('**/Cargo.lock', 'gui/SOURCE_LOCK.json') }}
           restore-keys: |
+            bazzite-split-cargo-${{ runner.os }}-1.93-1.98-
             bazzite-split-cargo-${{ runner.os }}-1.93.0-
 
       - name: Run unit and kernel idmap tests for split runtime
@@ -73,6 +78,15 @@ jobs:
           cargo test --locked -j 2 -p droidloom-supervisor --lib -- --skip storage_backup::tests::walk_
           test_bin=$(cargo test --locked -j 2 -p droidloom-supervisor --lib --no-run --message-format=json | jq -r 'select(.executable != null) | .executable' | head -n1)
           sudo timeout 30 "$test_bin" isolated_root::tests::external_user_owned_read_only_mounts_become_android_root_inside_cell --exact --nocapture --test-threads=1
+
+      - name: Build and test droidloom-gui
+        run: |
+          set -euo pipefail
+          gui_bin=$(cargo run --locked --manifest-path gui/tool/Cargo.toml -- build --jobs 2)
+          test -x "$gui_bin"
+          echo "DROIDLOOM_SPLIT_GUI_BIN=$gui_bin" >> "$GITHUB_ENV"
+          RUSTUP_TOOLCHAIN=1.98.0 CARGO_TARGET_DIR="$HOME/.cache/droidloom-gui/target" \
+            cargo test --locked --release --target x86_64-unknown-linux-gnu --manifest-path "$HOME/.cache/droidloom-gui/root-locked/droidloom/gui/Cargo.toml" --jobs 2
 
       - name: Build droidloom-host-shim RPM and droidloom-client archive
         run: |
@@ -97,6 +111,11 @@ jobs:
           bsdtar -xf "$rpm_file" -C "$rpm_extract"
           HOME="$smoke_home" "$rpm_extract/usr/bin/droidloomctl" bootstrap "$client_file"
           HOME="$smoke_home" "$smoke_home/.local/bin/droidloomctl" runtime status
+          test -x "$smoke_home/.local/bin/droidloom-gui"
+          test -f "$smoke_home/.local/share/applications/droidloom-install-apk.desktop"
+          test -x "$smoke_home/.local/share/kio/servicemenus/droidloom-install-apk.desktop"
+          grep -q "droidloom-install-apk.desktop" "$smoke_home/.local/share/applications/mimeinfo.cache"
+          grep -qx "Exec=$smoke_home/.local/bin/droidloom-gui" "$smoke_home/.local/share/applications/org.droidloom.Droidloom.desktop"
           rm -rf "$smoke_home" "$rpm_extract"
 
       - name: End-to-End Android 17 Boot on Fedora 45 KVM (SELinux Enforcing + Btrfs /var/home)
@@ -124,13 +143,14 @@ jobs:
           fi
           qemu-img create -f qcow2 -F qcow2 -b "$vm_dir/fedora-base.qcow2" "$vm_dir/fedora-disk.qcow2" 30G
 
-          echo "=== Pre-fetching upstream 0.1.0-75 Android images and Teto on host runner ==="
+          base_version=$(jq -r '.version + "-" + (.release | tostring)' packaging/arch/version.json)
+          echo "=== Pre-fetching upstream ${base_version} Android images and Teto on host runner ==="
           mkdir -p "$vm_dir/upstream"
           rel_json=$(curl -fsSL https://api.github.com/repos/denialwm/droidloom/releases/tags/packages)
-          img_url="https://github.com/denialwm/droidloom/releases/download/packages/droidloom-image-0.1.0-75-x86_64.pkg.tar.zst"
-          curl -fsSL --retry 3 -o "$vm_dir/upstream/droidloom-image-0.1.0-75-x86_64.pkg.tar.zst" "$img_url"
-          base_ver=$(tar --zstd -xOf "$vm_dir/upstream/droidloom-image-0.1.0-75-x86_64.pkg.tar.zst" .PKGINFO | awk -F' = ' '$1 == "depend" && $2 ~ /^droidloom-base=/ { sub(/^droidloom-base=/, "", $2); print $2; exit }')
-          base_ver=${base_ver:-0.1.0-75}
+          img_url="https://github.com/denialwm/droidloom/releases/download/packages/droidloom-image-${base_version}-x86_64.pkg.tar.zst"
+          curl -fsSL --retry 3 -o "$vm_dir/upstream/droidloom-image-${base_version}-x86_64.pkg.tar.zst" "$img_url"
+          base_ver=$(tar --zstd -xOf "$vm_dir/upstream/droidloom-image-${base_version}-x86_64.pkg.tar.zst" .PKGINFO | awk -F' = ' '$1 == "depend" && $2 ~ /^droidloom-base=/ { sub(/^droidloom-base=/, "", $2); print $2; exit }')
+          base_ver=${base_ver:-${base_version}}
           echo "Resolved required droidloom-base version: $base_ver"
           curl -fsSL --retry 3 -o "$vm_dir/upstream/droidloom-base-${base_ver}-x86_64.pkg.tar.zst" \
             "https://github.com/denialwm/droidloom/releases/download/packages/droidloom-base-${base_ver}-x86_64.pkg.tar.zst"
@@ -231,6 +251,7 @@ jobs:
               zstd \
               jq \
               curl \
+              desktop-file-utils \
               policycoreutils \
               audit
             sudo modprobe virtio_gpu
@@ -274,11 +295,15 @@ jobs:
             test "$(getenforce)" = "Enforcing"
           '
 
-          echo "=== Bootstrapping droidloom-client and importing upstream 0.1.0-75 Android images + Teto as UID 1000 ==="
+          echo "=== Bootstrapping droidloom-client and importing upstream Android images + Teto as UID 1000 ==="
           ssh "${ssh_opts[@]}" fedora@127.0.0.1 '
             set -euo pipefail
             test "$(id -u)" = "1000"
             /usr/bin/droidloomctl bootstrap /tmp/droidloom-client-*-x86_64.tar.zst
+            test -x ~/.local/bin/droidloom-gui
+            test -f ~/.local/share/applications/droidloom-install-apk.desktop
+            test -x ~/.local/share/kio/servicemenus/droidloom-install-apk.desktop
+            grep -q "droidloom-install-apk.desktop" ~/.local/share/applications/mimeinfo.cache
             ~/.local/bin/droidloomctl runtime import \
               /tmp/droidloom-base-*.pkg.tar.zst \
               /tmp/droidloom-image-*.pkg.tar.zst \

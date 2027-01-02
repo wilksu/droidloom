@@ -512,19 +512,73 @@ fn set_density_in(file: &Path, output: Option<&str>, per_scale: Option<f64>) -> 
     write_json(file, &densities)
 }
 
+fn data_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+}
+
 /// The icon Droidloom's catalog put on the host for `component`:
 /// `droidloom-<id>.png` among the user's 128 px hicolor icons.
 pub fn icon(component: &str) -> Option<PathBuf> {
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-        })?;
-    let path = data
+    let path = data_home()?
         .join("icons/hicolor/128x128/apps")
         .join(format!("droidloom-{}.png", application_id(0, component)));
     path.is_file().then_some(path)
+}
+
+/// Fingerprint of the host desktop entries and icons managed by
+/// `droidloom-applications`, used to detect installs, updates and removals
+/// triggered outside this window (such as Android's Files app or Play Store).
+pub fn catalog_fingerprint() -> [u8; 32] {
+    data_home().map_or([0; 32], |data| catalog_fingerprint_in(&data))
+}
+
+fn catalog_fingerprint_in(data: &Path) -> [u8; 32] {
+    let mut entries = Vec::new();
+    for (rel, suffix) in [
+        ("applications", ".desktop"),
+        ("icons/hicolor/128x128/apps", ".png"),
+    ] {
+        let dir = data.join(rel);
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("droidloom-") || !name.ends_with(suffix) {
+                continue;
+            }
+            if name == "droidloom-install-apk.desktop" {
+                continue;
+            }
+            let (len, mtime_nanos) = entry
+                .metadata()
+                .map(|meta| {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos());
+                    (meta.len(), mtime)
+                })
+                .unwrap_or((0, 0));
+            entries.push((rel, name.into_owned(), len, mtime_nanos));
+        }
+    }
+    entries.sort();
+    let mut digest = Sha256::new();
+    for (rel, name, len, mtime_nanos) in entries {
+        digest.update(rel.as_bytes());
+        digest.update([0]);
+        digest.update(name.as_bytes());
+        digest.update([0]);
+        digest.update(len.to_le_bytes());
+        digest.update(mtime_nanos.to_le_bytes());
+    }
+    digest.finalize().into()
 }
 
 /// The ID Droidloom's catalog names a launcher activity of an Android user
@@ -679,5 +733,37 @@ mod tests {
             google_id_of(Err("unknown variant `google_id`".into())),
             GoogleRegistration::NotApplicable
         );
+    }
+
+    #[test]
+    fn catalog_fingerprint_changes_when_apps_or_icons_change() {
+        let folder =
+            std::env::temp_dir().join(format!("droidloom-gui-catalog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let apps = folder.join("applications");
+        let icons = folder.join("icons/hicolor/128x128/apps");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::create_dir_all(&icons).unwrap();
+
+        let empty = catalog_fingerprint_in(&folder);
+        // Unrelated desktop files and the APK installer entry are ignored.
+        std::fs::write(apps.join("other.desktop"), "x").unwrap();
+        std::fs::write(apps.join("droidloom-install-apk.desktop"), "x").unwrap();
+        assert_eq!(catalog_fingerprint_in(&folder), empty);
+
+        let app_desktop = apps.join("droidloom-abc123.desktop");
+        std::fs::write(&app_desktop, "[Desktop Entry]\nName=Demo\n").unwrap();
+        let after_install = catalog_fingerprint_in(&folder);
+        assert_ne!(after_install, empty);
+
+        let app_icon = icons.join("droidloom-abc123.png");
+        std::fs::write(&app_icon, b"png").unwrap();
+        let after_icon = catalog_fingerprint_in(&folder);
+        assert_ne!(after_icon, after_install);
+
+        std::fs::remove_file(&app_desktop).unwrap();
+        std::fs::remove_file(&app_icon).unwrap();
+        assert_eq!(catalog_fingerprint_in(&folder), empty);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

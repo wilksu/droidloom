@@ -171,6 +171,10 @@ pub struct Droidloom {
     /// The last thing that went wrong, until the next change.
     note: Option<SharedString>,
     apps: Apps,
+    /// Last observed fingerprint of host desktop entries managed by droidloom-applications.
+    catalog_fingerprint: Option<[u8; 32]>,
+    /// True while a background `droidloom::apps()` refresh is already in flight.
+    apps_refreshing: bool,
     list: ListState,
     /// The window is at least `TWO_PANES` wide.
     wide: bool,
@@ -249,6 +253,8 @@ impl Droidloom {
             confirm_clear_play: false,
             note: None,
             apps: Apps::None,
+            catalog_fingerprint: None,
+            apps_refreshing: false,
             list: list_state(HOME_ISLANDS),
             wide: false,
             screen: Screen::Home,
@@ -286,9 +292,15 @@ impl Droidloom {
             match visible {
                 Err(_) => return,
                 Ok(true) => {
-                    let (state, figures) = cx.background_spawn(async { droidloom::state() }).await;
+                    let (state, figures, catalog) = cx
+                        .background_spawn(async {
+                            let (state, figures) = droidloom::state();
+                            let catalog = droidloom::catalog_fingerprint();
+                            (state, figures, catalog)
+                        })
+                        .await;
                     if this
-                        .update(cx, |view, cx| view.take_state(state, figures, cx))
+                        .update(cx, |view, cx| view.take_state(state, figures, catalog, cx))
                         .is_err()
                     {
                         return;
@@ -332,7 +344,13 @@ impl Droidloom {
         }
     }
 
-    fn take_state(&mut self, state: State, figures: Figures, cx: &mut Context<Self>) {
+    fn take_state(
+        &mut self,
+        state: State,
+        figures: Figures,
+        catalog: [u8; 32],
+        cx: &mut Context<Self>,
+    ) {
         let figures = matches!(state, State::Starting | State::Ready(_))
             .then(|| say_figures(figures))
             .flatten();
@@ -341,14 +359,19 @@ impl Droidloom {
             self.say_anew(cx);
         }
         if state == self.state {
-            if matches!(self.state, State::Ready(_))
-                && self.google_id == GoogleRegistration::Waiting
-                && !self.google_busy
-                && self
-                    .google_checked_at
-                    .is_none_or(|checked| checked.elapsed() >= GOOGLE_ID_RETRY)
-            {
-                self.read_google_id(cx);
+            if matches!(self.state, State::Ready(_)) {
+                if self.catalog_fingerprint != Some(catalog) && !self.apps_refreshing {
+                    self.catalog_fingerprint = Some(catalog);
+                    self.refresh_apps(cx, true);
+                }
+                if self.google_id == GoogleRegistration::Waiting
+                    && !self.google_busy
+                    && self
+                        .google_checked_at
+                        .is_none_or(|checked| checked.elapsed() >= GOOGLE_ID_RETRY)
+                {
+                    self.read_google_id(cx);
+                }
             }
             return;
         }
@@ -358,12 +381,15 @@ impl Droidloom {
         self.state = state;
         if ready && !was_ready {
             self.google_note = None;
+            self.catalog_fingerprint = Some(catalog);
             self.read_apps(cx);
             self.read_driver(cx);
             self.read_renderer(cx);
             self.read_google_id(cx);
         } else if !ready {
             self.apps = Apps::None;
+            self.catalog_fingerprint = None;
+            self.apps_refreshing = false;
             self.driver = None;
             self.renderer = None;
             self.google_id = GoogleRegistration::NotApplicable;
@@ -387,7 +413,14 @@ impl Droidloom {
     }
 
     fn read_apps(&mut self, cx: &mut Context<Self>) {
-        self.apps = Apps::Reading;
+        self.refresh_apps(cx, false);
+    }
+
+    fn refresh_apps(&mut self, cx: &mut Context<Self>, silent: bool) {
+        if !silent {
+            self.apps = Apps::Reading;
+        }
+        self.apps_refreshing = true;
         cx.spawn(async move |this, cx| {
             let read = cx
                 .background_spawn(async {
@@ -404,16 +437,24 @@ impl Droidloom {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
+                view.apps_refreshing = false;
                 // Android stopped meanwhile: the list is gone with it.
                 if !matches!(view.state, State::Ready(_)) {
                     return;
                 }
-                view.apps = match read {
-                    Ok(rows) => Apps::Read(rows),
-                    Err(why) => Apps::Failed(why.into()),
-                };
-                view.fit_list();
-                cx.notify();
+                match read {
+                    Ok(rows) => {
+                        view.apps = Apps::Read(rows);
+                        view.fit_list();
+                        cx.notify();
+                    }
+                    Err(why) if !silent => {
+                        view.apps = Apps::Failed(why.into());
+                        view.fit_list();
+                        cx.notify();
+                    }
+                    Err(_) => {}
+                }
             });
         })
         .detach();

@@ -383,15 +383,59 @@ pub fn build(
         )?;
     }
 
+    if let Ok(gui_bin) = std::env::var("DROIDLOOM_SPLIT_GUI_BIN") {
+        let gui_path = PathBuf::from(&gui_bin);
+        if !gui_path.is_file() {
+            return Err(format!("DROIDLOOM_SPLIT_GUI_BIN does not exist: {gui_bin}").into());
+        }
+        install_file(&gui_path, &client_root.join("bin/droidloom-gui"), 0o755)?;
+        install_file(
+            &repo.join("gui/org.droidloom.Droidloom.desktop"),
+            &client_root.join("share/applications/org.droidloom.Droidloom.desktop"),
+            0o644,
+        )?;
+    }
+
     install_file(
         &repo.join("packaging/environment.d/60-droidloom.conf"),
         &client_root.join("share/environment.d/60-droidloom.conf"),
         0o644,
     )?;
-    install_file(
-        &repo.join("packaging/arch/droidloom-install-apk.desktop"),
+    let install_apk_desktop = fs::read_to_string(repo.join("packaging/arch/droidloom-install-apk.desktop"))?
+        .replace(
+            "Name=Install in Android\n",
+            "Name=Install in Android\nName[zh_CN]=安装到 Android (Droidloom)\n",
+        )
+        .replace(
+            "TryExec=droidloomctl\n",
+            "TryExec=/usr/bin/droidloomctl\n",
+        )
+        .replace(
+            "Exec=droidloomctl install --notify %f\n",
+            "Exec=/usr/bin/droidloomctl install --notify %f\n",
+        );
+    write_file(
         &client_root.join("share/applications/droidloom-install-apk.desktop"),
+        install_apk_desktop.as_bytes(),
         0o644,
+    )?;
+    let kde_servicemenu = "\
+[Desktop Entry]
+Type=Service
+MimeType=application/vnd.android.package-archive;
+Actions=installInAndroid
+X-KDE-Priority=TopLevel
+
+[Desktop Action installInAndroid]
+Name=Install in Android (Droidloom)
+Name[zh_CN]=安装到 Android (Droidloom)
+Icon=application-vnd.android.package-archive
+Exec=/usr/bin/droidloomctl install --notify %f
+";
+    write_file(
+        &client_root.join("share/kio/servicemenus/droidloom-install-apk.desktop"),
+        kde_servicemenu.as_bytes(),
+        0o755,
     )?;
     install_file(
         &repo.join("packaging/arch/droidloom.directory"),
