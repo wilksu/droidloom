@@ -8,25 +8,31 @@
 //! virtual island list. Droidloom is asked off the main thread, and only
 //! while the window shows.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use denial_look::mobile::{CONTENT_EDGE, GROUP_HEIGHT, ISLAND_GAP, content_bottom, content_top};
+use denial_look::mobile::{
+    CONTENT_EDGE, GROUP_HEIGHT, ISLAND_GAP, TOUCH, content_bottom, content_top,
+};
 use denial_look::motion::DIM_ALPHA;
 use denial_look::{INSET, Look, SettingsWatch};
+use denial_look_gpui::input::{Submitted, TextInput, press_anywhere};
 use denial_look_gpui::{
     Icon, Item, Segment, backing, color, control_fill, control_radius, glass_group, icon, island,
     island_list, keep_count, list_state, modal_island, modal_layer, solid,
 };
 use gpui::{
-    AnyElement, App, AsyncApp, ClipboardItem, Context, Div, FocusHandle, Focusable, Font,
+    AnyElement, App, AsyncApp, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, Font,
     FontWeight, ListState, ObjectFit, SharedString, Stateful, Subscription, Task, WeakEntity,
     Window, actions, div, img, prelude::*, px, relative,
 };
 
+use crate::displays::{self, Display};
 use crate::droidloom::{
-    self, Action, Details, Figures, GamesDriver, GoogleRegistration, Renderer, RendererState, State,
+    self, Action, Densities, Details, Figures, GamesDriver, GoogleRegistration, Renderer,
+    RendererState, State,
 };
 
 actions!(droidloom_gui, [Back]);
@@ -41,8 +47,11 @@ const ROW_ICON: f32 = 40.0;
 const PAGE_ICON: f32 = 56.0;
 /// Where a row's text starts, for the separator under it.
 const ROW_TEXT: f32 = 14.0 + ROW_ICON + 12.0;
-/// The column's widest, for a wide window.
+/// A column's widest, for a wide window.
 const COLUMN: f32 = 640.0;
+/// A window this wide has the apps beside Android and the settings, as
+/// Denial's Settings has a page beside its list.
+const TWO_PANES: f32 = 800.0;
 /// The density per unit of scale the presenter takes when nothing is
 /// chosen, and the sizes offered around it.
 const DENSITY: f64 = 230.0;
@@ -52,7 +61,10 @@ const SIZES: [(&str, f64); 4] = [
     ("Large", 1.15),
     ("Larger", 1.3),
 ];
-/// The home list's islands above the apps: status, then settings.
+/// The densities Android takes.
+const DPI: std::ops::RangeInclusive<u32> = 72..=1280;
+/// The home list's islands above the apps, status and settings, where they
+/// have no pane of their own.
 const HOME_ISLANDS: usize = 2;
 
 /// What happens to the whole runtime.
@@ -61,6 +73,23 @@ enum Life {
     Start,
     Stop,
     Restart,
+}
+
+/// A screen listed under the app size, with a size for it alone: each one
+/// when there are several, and any that has a size of its own.
+#[derive(Debug, PartialEq)]
+struct Listed {
+    name: SharedString,
+    /// None while the screen is not in use.
+    scale: Option<f64>,
+}
+
+/// A density being typed.
+struct Typing {
+    /// The screen it is for; None for every screen.
+    screen: Option<SharedString>,
+    /// The scale of the screen it is typed for.
+    scale: f64,
 }
 
 /// One app in the list, as it is shown.
@@ -117,8 +146,15 @@ pub struct Droidloom {
     renderer: Option<RendererState>,
     /// A setting was chosen and is being written.
     choosing: bool,
-    /// The density per scale apps are laid out at.
-    density: f64,
+    /// The densities per scale apps are laid out at.
+    densities: Densities,
+    displays: Vec<Display>,
+    /// The screens to show a size for, worked out with the two above.
+    listed: Vec<Listed>,
+    /// The scale of the screen this window is on.
+    scale: f64,
+    typing: Option<Typing>,
+    dpi_field: Entity<TextInput>,
     /// Whether Android apps may use the webcams; `None` until read, and
     /// where braun serves the cameras.
     webcams: Option<bool>,
@@ -136,6 +172,8 @@ pub struct Droidloom {
     note: Option<SharedString>,
     apps: Apps,
     list: ListState,
+    /// The window is at least `TWO_PANES` wide.
+    wide: bool,
     screen: Screen,
     visible: bool,
     /// Wakes the poll at once, after a start or a stop.
@@ -171,6 +209,17 @@ impl Droidloom {
         let (status_top, insets) =
             denial_look_gpui::under_status_bar(window, cx, |this: &mut Self| &mut this.status_top);
         subscriptions.extend(insets);
+        let this = cx.weak_entity();
+        subscriptions.push(cx.observe_displays(move |_, cx| {
+            let _ = this.update(cx, |view, cx| view.read_displays(cx));
+        }));
+        let dpi_field = cx.new(|cx| TextInput::new("", &look, 1, cx));
+        subscriptions.push(cx.observe(&dpi_field, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.subscribe_in(
+            &dpi_field,
+            window,
+            |this, _, _: &Submitted, window, cx| this.take_typed(window, cx),
+        ));
         let state = State::Off;
         let (headline, detail) = describe(&state);
         Self {
@@ -186,7 +235,12 @@ impl Droidloom {
             driver: None,
             renderer: None,
             choosing: false,
-            density: DENSITY,
+            densities: Densities::default(),
+            displays: Vec::new(),
+            listed: Vec::new(),
+            scale: 1.0,
+            typing: None,
+            dpi_field,
             webcams: None,
             google_id: GoogleRegistration::NotApplicable,
             google_checked_at: None,
@@ -195,20 +249,27 @@ impl Droidloom {
             confirm_clear_play: false,
             note: None,
             apps: Apps::None,
-            list: list_state(HOME_ISLANDS + 1),
+            list: list_state(HOME_ISLANDS),
+            wide: false,
             screen: Screen::Home,
             visible: window.visibility().is_visible(),
             poke,
             _poll: cx.spawn(async move |this, cx| {
-                let (density, webcams) = cx
-                    .background_spawn(async { (droidloom::app_density(), droidloom::webcams()) })
+                let (densities, displays, webcams) = cx
+                    .background_spawn(async {
+                        (
+                            droidloom::densities(),
+                            displays::displays(),
+                            droidloom::webcams(),
+                        )
+                    })
                     .await;
                 let _ = this.update(cx, |view, cx| {
-                    if let Some(density) = density {
-                        view.density = density;
-                    }
+                    view.listed = listed(&displays, &densities);
+                    view.densities = densities;
+                    view.displays = displays;
                     view.webcams = webcams;
-                    cx.notify();
+                    view.say_anew(cx);
                 });
                 Self::poll(this, poked, cx).await
             }),
@@ -260,6 +321,8 @@ impl Droidloom {
             let look = cx.background_spawn(async { Look::load() }).await;
             let taken = this.update(cx, |view, cx| {
                 view.font = gpui::font(look.font_family(&cx.text_system().all_font_names()));
+                view.dpi_field
+                    .update(cx, |input, cx| input.restyle(&look, cx));
                 view.look = look;
                 cx.notify();
             });
@@ -275,7 +338,7 @@ impl Droidloom {
             .flatten();
         if figures != self.figures {
             self.figures = figures;
-            cx.notify();
+            self.say_anew(cx);
         }
         if state == self.state {
             if matches!(self.state, State::Ready(_))
@@ -320,7 +383,7 @@ impl Droidloom {
             self.read_details(package, cx);
         }
         self.fit_list();
-        cx.notify();
+        self.say_anew(cx);
     }
 
     fn read_apps(&mut self, cx: &mut Context<Self>) {
@@ -364,7 +427,7 @@ impl Droidloom {
             let _ = this.update(cx, |view, cx| {
                 if matches!(view.state, State::Ready(_)) {
                     view.driver = driver.ok();
-                    cx.notify();
+                    view.say_anew(cx);
                 }
             });
         })
@@ -377,7 +440,7 @@ impl Droidloom {
             let _ = this.update(cx, |view, cx| {
                 if matches!(view.state, State::Ready(_)) {
                     view.renderer = renderer.ok();
-                    cx.notify();
+                    view.say_anew(cx);
                 }
             });
         })
@@ -390,14 +453,14 @@ impl Droidloom {
         }
         self.google_busy = true;
         self.google_checked_at = Some(Instant::now());
-        cx.notify();
+        self.say_anew(cx);
         cx.spawn(async move |this, cx| {
             let registration = cx.background_spawn(async { droidloom::google_id() }).await;
             let _ = this.update(cx, |view, cx| {
                 view.google_busy = false;
                 if matches!(view.state, State::Ready(_)) {
                     view.google_id = registration;
-                    cx.notify();
+                    view.say_anew(cx);
                 }
             });
         })
@@ -412,7 +475,7 @@ impl Droidloom {
             "ID copied. Paste it on Google's page, wait a few minutes, then tap Clear Play & restart."
                 .into(),
         );
-        cx.notify();
+        self.say_anew(cx);
     }
 
     fn clear_play_and_restart(&mut self, cx: &mut Context<Self>) {
@@ -425,7 +488,7 @@ impl Droidloom {
         self.busy = Some("Restarting…");
         self.note = None;
         self.google_note = Some("Clearing Play Store and Play services…".into());
-        cx.notify();
+        self.say_anew(cx);
         cx.spawn(async move |this, cx| {
             let done = cx
                 .background_spawn(async { droidloom::clear_google_play_and_restart() })
@@ -444,7 +507,7 @@ impl Droidloom {
                     }
                 }
                 let _ = view.poke.try_send(());
-                cx.notify();
+                view.say_anew(cx);
             });
         })
         .detach();
@@ -456,7 +519,7 @@ impl Droidloom {
         }
         self.choosing = true;
         self.note = None;
-        cx.notify();
+        self.say_anew(cx);
         cx.spawn(async move |this, cx| {
             let done = cx
                 .background_spawn(async move { droidloom::set_renderer(choice) })
@@ -467,7 +530,7 @@ impl Droidloom {
                     Ok(state) => view.renderer = Some(state),
                     Err(why) => view.note = Some(why.into()),
                 }
-                cx.notify();
+                view.say_anew(cx);
             });
         })
         .detach();
@@ -479,7 +542,7 @@ impl Droidloom {
         }
         self.choosing = true;
         self.note = None;
-        cx.notify();
+        self.say_anew(cx);
         cx.spawn(async move |this, cx| {
             let done = cx
                 .background_spawn(async move { droidloom::set_games_driver(driver) })
@@ -490,7 +553,7 @@ impl Droidloom {
                     Ok(()) => view.driver = Some(driver),
                     Err(why) => view.note = Some(why.into()),
                 }
-                cx.notify();
+                view.say_anew(cx);
             });
         })
         .detach();
@@ -502,7 +565,7 @@ impl Droidloom {
         }
         self.choosing = true;
         self.note = None;
-        cx.notify();
+        self.say_anew(cx);
         cx.spawn(async move |this, cx| {
             let done = cx
                 .background_spawn(async move { droidloom::set_webcams(on) })
@@ -515,47 +578,128 @@ impl Droidloom {
                         view.note = Some(format!("Could not change the webcams: {why}").into());
                     }
                 }
-                cx.notify();
+                view.say_anew(cx);
             });
         })
         .detach();
     }
 
-    fn choose_density(&mut self, density: f64, cx: &mut Context<Self>) {
-        if self.choosing || self.density == density {
+    fn read_displays(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let displays = cx.background_spawn(async { displays::displays() }).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.displays != displays {
+                    view.listed = listed(&displays, &view.densities);
+                    view.displays = displays;
+                    view.say_anew(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Draws apps at `density` on `screen`, or on every one without a size of
+    /// its own; None for a screen drops its own.
+    fn choose_density(
+        &mut self,
+        screen: Option<SharedString>,
+        density: Option<f64>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.choosing {
             return;
         }
         self.choosing = true;
         self.note = None;
-        cx.notify();
+        self.say_anew(cx);
         cx.spawn(async move |this, cx| {
             let done = cx
-                .background_spawn(async move { droidloom::set_app_density(density) })
+                .background_spawn(async move {
+                    droidloom::set_density(screen.as_deref(), density)
+                        .map(|()| droidloom::densities())
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.choosing = false;
                 match done {
-                    Ok(()) => view.density = density,
+                    Ok(densities) => {
+                        view.listed = listed(&view.displays, &densities);
+                        view.densities = densities;
+                    }
                     Err(why) => view.note = Some(format!("Could not keep the size: {why}").into()),
                 }
-                cx.notify();
+                view.say_anew(cx);
             });
         })
         .detach();
     }
 
-    /// The home list's items: the status and settings islands, then the
-    /// apps' rows or one island about them.
-    fn home_count(&self) -> usize {
-        match &self.apps {
-            Apps::Read(rows) if !rows.is_empty() => HOME_ISLANDS + rows.len(),
-            Apps::None => HOME_ISLANDS,
-            _ => HOME_ISLANDS + 1,
+    /// Asks for a density for `screen`, starting from the one it has.
+    fn type_density(
+        &mut self,
+        typing: Typing,
+        now: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.typing = Some(typing);
+        self.dpi_field.update(cx, |input, cx| {
+            input.set_text(now.to_string(), cx);
+            input.select_text(cx);
+        });
+        window.focus(&self.dpi_field.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// The density typed, when Android takes it.
+    fn typed(&self, cx: &Context<Self>) -> Option<u32> {
+        let dpi = self.dpi_field.read(cx).text().trim().parse().ok()?;
+        DPI.contains(&dpi).then_some(dpi)
+    }
+
+    fn take_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dpi) = self.typed(cx) else {
+            return;
+        };
+        if let Some(typing) = self.stop_typing(window, cx) {
+            self.choose_density(typing.screen, Some(f64::from(dpi) / typing.scale), cx);
         }
+    }
+
+    fn stop_typing(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Typing> {
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+        self.typing.take()
+    }
+
+    /// The islands above the apps in the home list: none where they have a
+    /// pane of their own.
+    fn above(&self) -> usize {
+        if self.wide { 0 } else { HOME_ISLANDS }
+    }
+
+    /// The home list's items: the islands above the apps, then the apps'
+    /// rows or one island about them.
+    fn home_count(&self) -> usize {
+        self.above()
+            + match &self.apps {
+                Apps::Read(rows) if !rows.is_empty() => rows.len(),
+                Apps::None if !self.wide => 0,
+                _ => 1,
+            }
     }
 
     fn fit_list(&self) {
         keep_count(&self.list, self.home_count());
+    }
+
+    /// Draws the window again after something the status or the settings say
+    /// changed. The list keeps the height it last measured for what is out
+    /// of sight: told nothing, it would scroll back to an island of another
+    /// height, and the rows under it would jump.
+    fn say_anew(&self, cx: &mut Context<Self>) {
+        self.list.remeasure_items(0..self.above());
+        cx.notify();
     }
 
     fn change_life(&mut self, life: Life, cx: &mut Context<Self>) {
@@ -568,7 +712,7 @@ impl Droidloom {
             Life::Restart => "Restarting…",
         });
         self.note = None;
-        cx.notify();
+        self.say_anew(cx);
         cx.spawn(async move |this, cx| {
             let done = cx
                 .background_spawn(async move {
@@ -585,7 +729,7 @@ impl Droidloom {
                     view.note = Some(why.into());
                 }
                 let _ = view.poke.try_send(());
-                cx.notify();
+                view.say_anew(cx);
             });
         })
         .detach();
@@ -593,7 +737,7 @@ impl Droidloom {
 
     fn open_app(&mut self, row: Row, cx: &mut Context<Self>) {
         self.note = None;
-        cx.notify();
+        self.say_anew(cx);
         cx.spawn(async move |this, cx| {
             let opened = cx
                 .background_spawn(async move { droidloom::open(&row.app) })
@@ -601,7 +745,7 @@ impl Droidloom {
             if let Err(why) = opened {
                 let _ = this.update(cx, |view, cx| {
                     view.note = Some(why.into());
-                    cx.notify();
+                    view.say_anew(cx);
                 });
             }
         })
@@ -619,7 +763,7 @@ impl Droidloom {
             confirm: None,
         }));
         self.read_details(package, cx);
-        cx.notify();
+        self.say_anew(cx);
     }
 
     fn read_details(&mut self, package: String, cx: &mut Context<Self>) {
@@ -672,7 +816,7 @@ impl Droidloom {
         page.said = None;
         let package = page.row.app.package.clone();
         self.note = None;
-        cx.notify();
+        self.say_anew(cx);
         cx.spawn(async move |this, cx| {
             let asked = package.clone();
             let done = cx
@@ -690,7 +834,7 @@ impl Droidloom {
                             view.read_apps(cx);
                             view.fit_list();
                         }
-                        cx.notify();
+                        view.say_anew(cx);
                         return;
                     }
                     Ok(()) => {
@@ -702,7 +846,7 @@ impl Droidloom {
                     }
                 }
                 view.read_details(package, cx);
-                cx.notify();
+                view.say_anew(cx);
             });
         })
         .detach();
@@ -716,7 +860,10 @@ impl Droidloom {
             Screen::App(_) => {
                 self.screen = Screen::Home;
                 self.note = None;
-                cx.notify();
+                self.say_anew(cx);
+            }
+            Screen::Home if self.typing.is_some() => {
+                self.stop_typing(window, cx);
             }
             Screen::Home if self.confirm_clear_play => {
                 self.confirm_clear_play = false;
@@ -740,7 +887,7 @@ impl Droidloom {
     fn button(
         &self,
         id: impl Into<gpui::ElementId>,
-        label: &'static str,
+        label: impl Into<SharedString>,
         accent: bool,
         enabled: bool,
     ) -> Stateful<Div> {
@@ -764,7 +911,7 @@ impl Droidloom {
             .bg(fill)
             .text_color(text)
             .font_weight(FontWeight::SEMIBOLD)
-            .child(label)
+            .child(label.into())
             .when(enabled, |button| button.cursor_pointer())
             .when(!enabled, |button| button.opacity(0.4))
     }
@@ -898,23 +1045,6 @@ impl Droidloom {
         choose: fn(&mut Self, T, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> Div {
-        let pills = options
-            .iter()
-            .enumerate()
-            .map(|(ix, &(name, value, chosen))| {
-                let pill = self
-                    .button((id, ix), name, chosen, enabled)
-                    .flex_1()
-                    .px(px(8.));
-                if enabled && !chosen {
-                    pill.on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        choose(this, value, cx);
-                    }))
-                } else {
-                    pill
-                }
-            });
         div()
             .px(px(16.))
             .py(px(12.))
@@ -929,7 +1059,130 @@ impl Droidloom {
                     .child(label)
                     .child(self.secondary(detail)),
             )
-            .child(div().flex().gap(px(6.)).children(pills))
+            .child(self.pills(id, options, enabled, choose, cx))
+    }
+
+    fn pills<T: Copy + 'static>(
+        &self,
+        id: impl Into<SharedString>,
+        options: &[(&'static str, T, bool)],
+        enabled: bool,
+        choose: impl Fn(&mut Self, T, &mut Context<Self>) + Clone + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = id.into();
+        let pills = options
+            .iter()
+            .enumerate()
+            .map(|(ix, &(name, value, chosen))| {
+                let pill = self
+                    .button((id.clone(), ix), name, chosen, enabled)
+                    .flex_1()
+                    .px(px(8.));
+                if enabled && !chosen {
+                    let choose = choose.clone();
+                    pill.on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        choose(this, value, cx);
+                    }))
+                } else {
+                    pill
+                }
+            });
+        div().flex().flex_wrap().gap(px(6.)).children(pills)
+    }
+
+    /// How big apps draw on `screen`, or on every one without a size of its
+    /// own: the density, which opens to type another, and the sizes offered.
+    fn size_row(&self, screen: Option<&Listed>, cx: &mut Context<Self>) -> Div {
+        let free = !self.choosing;
+        let own = screen.and_then(|screen| self.densities.outputs.get(&*screen.name).copied());
+        let density = own.or(self.densities.every).unwrap_or(DENSITY);
+        let sizes = SIZES.map(|(name, factor)| {
+            let size = DENSITY * factor;
+            (name, size, (density - size).abs() < 0.5)
+        });
+        let (label, detail) = match screen {
+            None if self.listed.is_empty() => (
+                "App size".into(),
+                "How big Android apps draw on every screen. Open apps follow at once",
+            ),
+            None => (
+                "App size".into(),
+                "How big Android apps draw on every screen without a size of its own. Open apps follow at once",
+            ),
+            Some(screen) => (
+                screen.name.clone(),
+                match (own, screen.scale) {
+                    (Some(_), Some(_)) => "A size of its own",
+                    (Some(_), None) => "A size of its own. Not in use now",
+                    (None, _) => "The size of every screen",
+                },
+            ),
+        };
+        let name = screen.map(|screen| screen.name.clone());
+        let id = SharedString::from(format!("size-{}", name.as_deref().unwrap_or_default()));
+        let reset = own.map(|_| {
+            let name = name.clone();
+            self.button((id.clone(), SIZES.len()), "Reset", false, free)
+                .when(free, |button| {
+                    button.on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.choose_density(name.clone(), None, cx);
+                    }))
+                })
+        });
+        let dpi = screen
+            .map_or(Some(self.scale), |screen| screen.scale)
+            .map(|scale| {
+                let dpi = (density * scale).round() as u32;
+                let custom = !sizes.iter().any(|&(_, _, chosen)| chosen);
+                let name = name.clone();
+                self.button(
+                    (id.clone(), SIZES.len() + 1),
+                    format!("{dpi} dpi"),
+                    custom,
+                    free,
+                )
+                .when(free, |button| {
+                    button.on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        let screen = name.clone();
+                        this.type_density(Typing { screen, scale }, dpi, window, cx);
+                    }))
+                })
+            });
+        div()
+            .px(px(16.))
+            .py(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(label)
+                            .child(self.secondary(detail)),
+                    )
+                    .children(reset)
+                    .children(dpi),
+            )
+            .child(self.pills(
+                id,
+                &sizes,
+                free,
+                move |this, size, cx| this.choose_density(name.clone(), Some(size), cx),
+                cx,
+            ))
     }
 
     /// The webcam switch: off until the user turns it on.
@@ -988,6 +1241,7 @@ impl Droidloom {
                     "If Play Store says this device is not certified, copy this Android's ID and register it on Google's page once, then clear Play storage and restart.",
                     div()
                         .flex()
+                        .flex_wrap()
                         .gap(px(8.))
                         .child(copy_open.flex_1())
                         .child(clear_restart.flex_1()),
@@ -1039,13 +1293,6 @@ impl Droidloom {
     /// games driver, and the webcams where braun does not serve the cameras.
     fn settings_island(&self, cx: &mut Context<Self>) -> Div {
         let free = !self.choosing;
-        let sizes: Vec<_> = SIZES
-            .iter()
-            .map(|&(name, factor)| {
-                let density = DENSITY * factor;
-                (name, density, (self.density - density).abs() < 0.5)
-            })
-            .collect();
         let ready = matches!(self.state, State::Ready(_));
         let drivers = [
             (
@@ -1090,18 +1337,13 @@ impl Droidloom {
             }
             _ => "How Android apps draw. Open apps keep theirs until they start again",
         };
-        island(&self.look)
-            .child(self.choice(
-                "size",
-                (
-                    "App size",
-                    "How big Android apps draw on every screen. Open apps follow at once",
-                ),
-                &sizes,
-                free,
-                Self::choose_density,
-                cx,
-            ))
+        let mut island = island(&self.look).child(self.size_row(None, cx));
+        for screen in &self.listed {
+            island = island
+                .child(self.separator())
+                .child(self.size_row(Some(screen), cx));
+        }
+        island
             .child(self.separator())
             .child(self.choice(
                 "driver",
@@ -1179,32 +1421,37 @@ impl Droidloom {
     }
 
     fn home_item(&self, ix: usize, cx: &mut Context<Self>) -> Item {
-        match ix {
-            0 => return Item::apart(self.status_island(cx)),
-            1 => return Item::apart(self.settings_island(cx)),
-            _ => {}
-        }
-        let ix = ix + 1 - HOME_ISLANDS;
+        let Some(ix) = ix.checked_sub(self.above()) else {
+            return Item::apart(if ix == 0 {
+                self.status_island(cx)
+            } else {
+                self.settings_island(cx)
+            });
+        };
         match &self.apps {
+            Apps::None if self.wide => {
+                Item::apart(self.apps_island("Android's apps show here once it runs".into()))
+            }
             Apps::None => Item::None,
             Apps::Reading => Item::apart(self.apps_island("Reading Android's apps…".into())),
             Apps::Failed(why) => Item::apart(self.apps_island(why.clone())),
             Apps::Read(rows) if rows.is_empty() => {
                 Item::apart(self.apps_island("Android has no apps to open".into()))
             }
-            Apps::Read(rows) => match rows.get(ix - 1) {
+            Apps::Read(rows) => match rows.get(ix) {
                 Some(row) => Item::row(
-                    Segment::at(ix - 1, rows.len()),
+                    Segment::at(ix, rows.len()),
                     Some(ROW_TEXT),
-                    self.app_row(ix - 1, row, cx),
+                    self.app_row(ix, row, cx),
                 ),
                 None => Item::None,
             },
         }
     }
 
-    /// The list, in the middle of a wide window, no wider than the column:
-    /// its rows take their island's width from it.
+    /// The list, no wider than the column: its rows take their island's
+    /// width from it. In a wide window the status and the settings are a
+    /// column of their own beside it.
     fn home(&self, cx: &mut Context<Self>) -> AnyElement {
         let list = island_list(
             &self.list,
@@ -1214,16 +1461,46 @@ impl Droidloom {
             cx,
             |this, ix, _, cx| this.home_item(ix, cx),
         );
+        let column = |content: AnyElement| {
+            div()
+                .h_full()
+                .flex_1()
+                .min_w_0()
+                .max_w(px(COLUMN + 2.0 * CONTENT_EDGE))
+                .child(content)
+        };
         div()
             .size_full()
             .flex()
             .justify_center()
-            .child(
-                div()
-                    .h_full()
-                    .w_full()
-                    .max_w(px(COLUMN + 2.0 * CONTENT_EDGE))
-                    .child(list),
+            .when(self.wide, |panes| {
+                let islands = vec![self.status_island(cx), self.settings_island(cx)];
+                panes.child(column(self.scrolling("android", islands)))
+            })
+            .child(column(list.into_any_element()))
+            .into_any_element()
+    }
+
+    /// A screen of a few islands, or a pane of one: they scroll together.
+    fn scrolling(&self, id: &'static str, islands: Vec<Div>) -> AnyElement {
+        div()
+            .cull_offscreen()
+            // Nothing in it follows the scroll: the last frame, moved.
+            .replay_scroll(|_, _, _| false)
+            .id(id)
+            .size_full()
+            .overflow_y_scroll()
+            .px(px(CONTENT_EDGE))
+            .pt(px(self.status_top + INSET + content_top()))
+            .pb(px(content_bottom(0.0, 0.0, 0.0)))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(ISLAND_GAP))
+            .children(
+                islands
+                    .into_iter()
+                    .map(|island| div().w_full().max_w(px(COLUMN)).child(island)),
             )
             .into_any_element()
     }
@@ -1395,26 +1672,7 @@ impl Droidloom {
         if let Some(note) = self.note_line() {
             islands.push(island(&self.look).p(px(16.)).child(note));
         }
-        div()
-            .cull_offscreen()
-            // Nothing on the page follows the scroll: the last frame, moved.
-            .replay_scroll(|_, _, _| false)
-            .id("page")
-            .size_full()
-            .overflow_y_scroll()
-            .px(px(CONTENT_EDGE))
-            .pt(px(self.status_top + INSET + content_top()))
-            .pb(px(content_bottom(0.0, 0.0, 0.0)))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(ISLAND_GAP))
-            .children(
-                islands
-                    .into_iter()
-                    .map(|island| div().w_full().max_w(px(COLUMN)).child(island)),
-            )
-            .into_any_element()
+        self.scrolling("page", islands)
     }
 
     /// A line of a figure: its label and its value.
@@ -1692,6 +1950,81 @@ impl Droidloom {
             .into_any_element()
     }
 
+    /// Asks for a density to draw apps at.
+    fn density_dialog(&self, typing: &Typing, cx: &mut Context<Self>) -> AnyElement {
+        let (least, most) = (DPI.start(), DPI.end());
+        let body = if typing.screen.is_none() && !self.listed.is_empty() {
+            format!(
+                "Enter a density from {least} to {most} dpi for this screen. \
+                 The others draw apps at the same size."
+            )
+        } else {
+            format!("Enter a density from {least} to {most} dpi.")
+        };
+        let ready = self.typed(cx).is_some();
+        let buttons = div()
+            .flex()
+            .gap(px(8.))
+            .child(
+                self.button("density-cancel", "Cancel", false, true)
+                    .flex_1()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.stop_typing(window, cx);
+                    })),
+            )
+            .child(
+                self.button("density-set", "Set", true, ready)
+                    .flex_1()
+                    .when(ready, |button| {
+                        button.on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.take_typed(window, cx);
+                        }))
+                    }),
+            );
+        modal_layer(DIM_ALPHA)
+            .id("density-dim")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.stop_typing(window, cx);
+            }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(CONTENT_EDGE))
+            .child(
+                modal_island(&self.look)
+                    .id("density-dialog")
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .w_full()
+                    .max_w(px(420.))
+                    .p(px(20.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(19.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(relative(1.25))
+                            .child("Custom size"),
+                    )
+                    .child(self.secondary(body))
+                    .child(
+                        press_anywhere(div(), &self.dpi_field)
+                            .h(px(TOUCH))
+                            .px(px(14.))
+                            .flex()
+                            .items_center()
+                            .rounded(control_radius(&self.look))
+                            .bg(control_fill(&self.look))
+                            .child(div().flex_1().min_w_0().child(self.dpi_field.clone())),
+                    )
+                    .child(buttons),
+            )
+            .into_any_element()
+    }
+
     fn top_group(&self, cx: &mut Context<Self>) -> Div {
         let title = match &self.screen {
             Screen::Home => SharedString::from("Droidloom"),
@@ -1738,6 +2071,28 @@ impl Droidloom {
                     ),
             )
     }
+}
+
+/// The screens to show a size for beside every screen's: `displays` when
+/// there are several, and those with a density of their own, in use or not.
+fn listed(displays: &[Display], densities: &Densities) -> Vec<Listed> {
+    let mut screens: BTreeMap<&str, Option<f64>> = densities
+        .outputs
+        .keys()
+        .map(|name| (name.as_str(), None))
+        .collect();
+    for display in displays {
+        if displays.len() > 1 || screens.contains_key(display.name.as_str()) {
+            screens.insert(&display.name, Some(display.scale));
+        }
+    }
+    screens
+        .into_iter()
+        .map(|(name, scale)| Listed {
+            name: name.to_owned().into(),
+            scale,
+        })
+        .collect()
 }
 
 /// What the status island says about `state`.
@@ -1856,12 +2211,21 @@ fn waiting(details: &Option<Result<Details, SharedString>>) -> SharedString {
 }
 
 impl Render for Droidloom {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let wide = f32::from(window.viewport_size().width) >= TWO_PANES;
+        if wide != self.wide {
+            self.wide = wide;
+            self.fit_list();
+        }
+        // The window's own zoom is no scale of the screen's.
+        self.scale = displays::in_120ths(f64::from(window.scale_factor() / window.zoom()));
         let (content, dialog) = match &self.screen {
             Screen::Home => (
                 self.home(cx),
-                self.confirm_clear_play
-                    .then(|| self.clear_play_dialog(cx)),
+                match &self.typing {
+                    Some(typing) => Some(self.density_dialog(typing, cx)),
+                    None => self.confirm_clear_play.then(|| self.clear_play_dialog(cx)),
+                },
             ),
             Screen::App(page) => (
                 self.page(page, cx),
@@ -1893,6 +2257,31 @@ mod tests {
         assert_eq!(day(1), Some("1970-01-01".to_owned()));
         assert_eq!(day(951_782_400_000), Some("2000-02-29".to_owned()));
         assert_eq!(day(1_797_811_200_000), Some("2026-12-21".to_owned()));
+    }
+
+    #[test]
+    fn screens_are_listed_beside_others_or_with_a_size_of_their_own() {
+        let display = |name: &str, scale| Display {
+            name: name.into(),
+            scale,
+        };
+        let row = |name: &'static str, scale| Listed {
+            name: name.into(),
+            scale,
+        };
+        let own = |name: &str| Densities {
+            every: Some(230.0),
+            outputs: [(name.to_owned(), 140.0)].into(),
+        };
+        let one = [display("DSI-1", 2.0)];
+        let two = [display("DSI-2", 2.0), display("DSI-1", 1.5)];
+        assert_eq!(listed(&one, &Densities::default()), []);
+        assert_eq!(listed(&one, &own("DSI-1")), [row("DSI-1", Some(2.0))]);
+        assert_eq!(listed(&one, &own("DP-1")), [row("DP-1", None)]);
+        assert_eq!(
+            listed(&two, &own("DSI-1")),
+            [row("DSI-1", Some(1.5)), row("DSI-2", Some(2.0))]
+        );
     }
 
     #[test]

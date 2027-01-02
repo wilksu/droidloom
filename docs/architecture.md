@@ -127,7 +127,8 @@ A mouse wheel or touchpad reaches Android as its own mouse `ACTION_SCROLL` at
 the pointer, on a separate device, so it holds no contact and never joins a
 touch gesture. A wheel notch, or its high-resolution fraction, is one Android
 notch; a touchpad moves content as far as the fingers move, 64 dp per notch at
-the task's density.
+the task's density. It carries the modifier keys the task holds, so Ctrl and the
+wheel zoom where an app offers it.
 
 A pen or eraser reaches Android as a stylus through `zwp_tablet_v2`: hover,
 contact, pressure, distance, tilt and the two side buttons, on the host stylus
@@ -425,7 +426,8 @@ display's density stays, so the task keeps it when the display's changes. The
 file is watched, so a change reaches open windows at once.
 Without it, a task gets 230 per unit of scale. `droidloomctl dpi` writes
 `dpiPerScale`, creating the file when missing, and resets Android's font
-scale.
+scale; with `--output CONNECTOR` it writes that output's entry in `outputs`
+and leaves Android's display and font scale alone.
 
 Android's display takes the density of the largest output, the one the
 bootstrap canvas is: the presenter sends it on the bootstrap display's object,
@@ -552,6 +554,16 @@ is delegated to the host catalog. It takes snapshots at connection and changes,
 with batched icon fetches and no healthy idle polling or app_process startup.
 SystemUI sends an initial notification snapshot followed by changed posts and
 versioned removals; unchanged entries do not re-encode their icons.
+The presenter answers with what Denial's settings say about notifications, from
+`$XDG_RUNTIME_DIR/denial/settings.json`, and again at each change. The host plays the
+sound of a notification: SystemUI says with each post whether its channel would sound,
+and registers no ringtone player, so Android plays none. A channel's own sound is not
+sent; the host's notification sound stands in for it. For two minutes after a start,
+while apps post what they missed, only new messages and reminders sound, about as in
+Android. Vibrations reach the host without
+what they are for, so SystemUI applies the settings in Android: Do not disturb as the listener hint that disables notification effects,
+which leaves calls and Android's own Do not disturb alone, silent mode as Android's
+vibrate ringer mode, and the vibration strength through `IVibratorControlService`.
 The lifecycle daemon blocks on its control listener, a pidfd for the exact
 owned namespace child and a sticky eventfd written by SIGTERM/SIGINT. There is
 no periodic idle health timeout. Child exit still triggers teardown, and

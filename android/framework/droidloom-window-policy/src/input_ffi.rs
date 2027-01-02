@@ -191,6 +191,14 @@ impl State {
             self.controller_target = target;
         }
     }
+    /// Controllers follow the keyboard, so their focus is the keyboard's too.
+    fn focus_keyboard(&mut self) {
+        let focused = self.controller_focus.map(|(task, _)| task);
+        let mut next = self.engine.clone();
+        if self.cancel(next.focus_keyboard(focused, now())) {
+            self.engine = next;
+        }
+    }
     fn release_controllers(&mut self) {
         for id in std::mem::take(&mut self.controllers) {
             self.controller(CONTROLLER_DETACH, id, -1, 0);
@@ -555,6 +563,7 @@ fn receive(listener: &SeqPacketListener, wake: &SeqPacket) -> Result<(), String>
                 Record::ControllerFocus(focus) => {
                     state.controller_focus = focus;
                     state.aim_controllers();
+                    state.focus_keyboard();
                 }
                 Record::DisplayPower(powered) => {
                     if !powered {
@@ -886,7 +895,7 @@ mod tests {
         let event = received.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!((event.pointers[0].x, event.pointers[0].y), (32.0, 43.0));
         client
-            .send_record(&encode_key(0, 42, 101, 0, 30, 0, 55, 7).unwrap(), &[])
+            .send_record(&encode_key(0, 42, 101, 0, 30, 0, 0, 55, 7).unwrap(), &[])
             .unwrap();
         assert_eq!(
             received
@@ -895,6 +904,22 @@ mod tests {
                 .serial,
             55
         );
+        // The window lost the keyboard: the key's release will not come here.
+        client
+            .send_record(
+                &droidloom_input_protocol::encode_controller_focus(None).unwrap(),
+                &[],
+            )
+            .unwrap();
+        let cancelled = received.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            (cancelled.scan_code, cancelled.action, cancelled.flags),
+            (30, 1, 0x68)
+        );
+        client
+            .send_record(&encode_key(0, 42, 101, 0, 30, 0, 0, 55, 7).unwrap(), &[])
+            .unwrap();
+        received.recv_timeout(Duration::from_secs(2)).unwrap();
         droidloom_input_retire(42, 7);
         let cancelled = received.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(
@@ -916,10 +941,10 @@ mod tests {
             release
         ));
         client
-            .send_record(&encode_key(0, 42, 102, 0, 30, 0, 56, 7).unwrap(), &[])
+            .send_record(&encode_key(0, 42, 102, 0, 30, 0, 0, 56, 7).unwrap(), &[])
             .unwrap();
         client
-            .send_record(&encode_key(0, 42, 103, 0, 30, 0, 57, 8).unwrap(), &[])
+            .send_record(&encode_key(0, 42, 103, 0, 30, 0, 0, 57, 8).unwrap(), &[])
             .unwrap();
         assert_eq!(
             received

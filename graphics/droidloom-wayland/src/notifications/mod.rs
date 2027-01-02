@@ -18,6 +18,10 @@ use std::{
     time::Duration,
 };
 use zbus::{Connection, MatchRule, Message, MessageStream, Proxy, message::Type, zvariant::Value};
+
+mod policy;
+use policy::HostPolicy;
+
 const NAME: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 // Room for a 96 px large icon in hex next to the longest texts.
@@ -113,6 +117,10 @@ struct Note {
     icon: String,
     /// Android's heads-up decision for this post.
     alert: bool,
+    /// Android would sound for this post: the host plays its notification
+    /// sound, Android none. Older Droidloom SystemUI builds do not send it.
+    #[serde(default)]
+    sound: bool,
     /// A banner that never enters the host's notification list. Older
     /// Droidloom SystemUI builds do not send it.
     #[serde(default)]
@@ -349,8 +357,8 @@ struct Desktop<'a> {
 }
 impl Desktop<'_> {
     /// `quiet` marks a replay of what Android already showed: Denial adds or
-    /// updates the card without a banner. Other desktops ignore the `x-denial`
-    /// hints.
+    /// updates the card without a banner or a sound. Other desktops ignore the
+    /// `x-denial` hints.
     async fn notify(&self, n: &Note, replaces: u32, quiet: bool) -> zbus::Result<u32> {
         let actions: Vec<&str> = if self.capabilities.iter().any(|c| c == "actions") {
             n.actions
@@ -395,8 +403,11 @@ fn notify_hints(n: &Note, quiet: bool) -> (&'static str, HashMap<&'static str, V
     hints.insert("urgency", Value::from(n.urgency));
     hints.insert("resident", Value::from(n.ongoing));
     hints.insert("x-denial-clearable", Value::from(n.clearable));
-    // Android retains sound policy, including channel preferences and DND.
-    hints.insert("suppress-sound", Value::from(true));
+    // Android decides whether, by channel and its own Do not disturb; the
+    // desktop plays the sound, also for an update of the same conversation.
+    let sound = n.sound && !quiet;
+    hints.insert("suppress-sound", Value::from(!sound));
+    hints.insert("x-denial-sound", Value::from(sound));
     hints.insert("x-denial-alert", Value::from(n.alert && !quiet));
     hints.insert("transient", Value::from(n.transient));
     let desktop_entry = (!n.component.is_empty()).then(|| {
@@ -502,6 +513,7 @@ enum Event {
     Data(io::Result<Vec<u8>>),
     Signal(Option<zbus::Result<Message>>),
     Owner(Option<zbus::Result<Message>>),
+    Policy,
 }
 async fn read_peer(peer: Option<&Peer>) -> Event {
     let Some(peer) = peer else {
@@ -526,7 +538,8 @@ async fn run(
         .build()
         .await?;
     let framework = || AndroidIds::of_cell().host(aid::SYSTEM);
-    serve(listener, state_path, conn, framework, grants).await
+    let policy = HostPolicy::new(std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from));
+    serve(listener, state_path, conn, framework, grants, policy).await
 }
 async fn serve(
     listener: &Async<UnixListener>,
@@ -534,6 +547,7 @@ async fn serve(
     conn: Connection,
     peer_uid: impl Fn() -> u32,
     grants: &HostGrants,
+    mut policy: HostPolicy,
 ) -> Result<()> {
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
@@ -584,9 +598,13 @@ async fn serve(
                 async { Event::Accept(listener.accept().await) },
                 read_peer(peer.as_ref()),
             ),
-            future::race(async { Event::Signal(signals.next().await) }, async {
-                Event::Owner(owners.next().await)
-            }),
+            future::race(
+                async { Event::Signal(signals.next().await) },
+                future::race(async { Event::Owner(owners.next().await) }, async {
+                    policy.touched().await;
+                    Event::Policy
+                }),
+            ),
         )
         .await;
         match event {
@@ -610,12 +628,11 @@ async fn serve(
                 match peer.as_mut().unwrap().ingest(&bytes) {
                     Ok(snapshots) => {
                         if !had_hello && peer.as_ref().unwrap().hello {
-                            if peer
-                                .as_ref()
-                                .unwrap()
-                                .send(serde_json::json!({"type":"hello","abi":3}))
-                                .await
-                                .is_err()
+                            policy.reload();
+                            let android = peer.as_ref().unwrap();
+                            let hello = serde_json::json!({"type":"hello","abi":3});
+                            if android.send(hello).await.is_err()
+                                || android.send(policy.message()).await.is_err()
                             {
                                 peer = None;
                                 continue;
@@ -627,7 +644,9 @@ async fn serve(
                                 Update::Snapshot(snapshot) => {
                                     reconcile(&mut state, snapshot, &desktop).await?
                                 }
-                                Update::Post(note) => {
+                                Update::Post(mut note) => {
+                                    // Android vibrates for it instead.
+                                    note.sound &= !policy.silent();
                                     upsert(&mut state, note.key.clone(), note, &desktop, false)
                                         .await?
                                 }
@@ -734,6 +753,15 @@ async fn serve(
                         state.save(state_path)?;
                     }
                     _ => (),
+                }
+            }
+            Event::Policy => {
+                if policy.reload() {
+                    if let Some(android) = peer.as_ref().filter(|peer| peer.hello) {
+                        if android.send(policy.message()).await.is_err() {
+                            peer = None;
+                        }
+                    }
                 }
             }
             Event::Owner(_) | Event::Signal(_) => return Err("session bus closed".into()),

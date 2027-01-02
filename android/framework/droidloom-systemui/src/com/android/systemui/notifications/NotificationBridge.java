@@ -3,15 +3,19 @@ package com.android.systemui.notifications;
 
 import android.app.ActivityOptions;
 import android.app.Notification;
+import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.drawable.Drawable;
+import android.media.AudioManager;
 import android.media.session.MediaSession;
+import android.net.Uri;
 import com.android.droidloom.runtime.HostChannel;
 import android.os.Bundle;
 import android.os.Handler;
@@ -38,6 +42,9 @@ public final class NotificationBridge extends NotificationListenerService implem
     private static final int MAX_ACTIVE = 256;
     /** The extra Droidloom's system server sets on a notice meant only as a banner. */
     private static final String TRANSIENT = "droidloom.transient";
+    private static final String HOST_SILENT = "host-silent";
+    /** Android's own config_notifAvalancheTimeoutMillis: how long apps catch up after a start. */
+    private static final long CATCHING_UP = 120_000;
     // Room for a 96 px large icon in hex next to the longest texts.
     private static final int MAX_FRAME = 262144;
     private final Context context;
@@ -46,6 +53,8 @@ public final class NotificationBridge extends NotificationListenerService implem
     private final LinkedHashMap<String, Entry> active = new LinkedHashMap<>();
     // Keys whose latest post should alert and has not reached the host yet.
     private final HashSet<String> alerting = new HashSet<>();
+    // The same for those whose latest post should sound.
+    private final HashSet<String> sounding = new HashSet<>();
     private final LruCache<String, String> icons = new LruCache<>(32);
     private final LruCache<String, String> components = new LruCache<>(32);
     private final String session = UUID.randomUUID().toString();
@@ -56,6 +65,10 @@ public final class NotificationBridge extends NotificationListenerService implem
     // A media notification whose session the host already holds as a player
     // stays in Android: the player is the host's card for it.
     private volatile Predicate<MediaSession.Token> hostPlayer = token -> false;
+    private final NotificationVibration vibration = new NotificationVibration();
+    // The host's Do not disturb. Owned by the main thread.
+    private boolean quiet;
+    private final long started = System.currentTimeMillis();
     private static final class Entry {
         final StatusBarNotification sbn;
         final String version;
@@ -86,11 +99,12 @@ public final class NotificationBridge extends NotificationListenerService implem
     }
     @Override public void onListenerConnected() {
         synchronized (lock) {
-            active.clear(); alerting.clear(); listening=true;
+            active.clear(); alerting.clear(); sounding.clear(); listening=true;
             StatusBarNotification[] all=getActiveNotifications();
             if (all!=null) for (StatusBarNotification sbn:all) put(sbn, getCurrentRanking(), false);
             dirty=true; lock.notifyAll();
         }
+        hush();
     }
     @Override public void onListenerDisconnected() {
         listening=false;
@@ -100,20 +114,22 @@ public final class NotificationBridge extends NotificationListenerService implem
         synchronized(lock) { put(sbn,ranking,true); dirty=true; lock.notifyAll(); }
     }
     @Override public void onNotificationRemoved(StatusBarNotification sbn) {
-        synchronized(lock) { active.remove(sbn.getKey()); alerting.remove(sbn.getKey()); dirty=true; lock.notifyAll(); }
+        synchronized(lock) { forget(sbn.getKey()); dirty=true; lock.notifyAll(); }
     }
     private void put(StatusBarNotification sbn, RankingMap map, boolean live) {
         Ranking rank = new Ranking();
         boolean ranked = map!=null && map.getRanking(sbn.getKey(),rank);
         int importance=ranked?rank.getImportance():NotificationManager.IMPORTANCE_DEFAULT;
         if (ranked && (rank.isSuspended() || importance==NotificationManager.IMPORTANCE_NONE)) {
-            active.remove(sbn.getKey()); alerting.remove(sbn.getKey()); return;
+            forget(sbn.getKey()); return;
         }
         boolean update=active.containsKey(sbn.getKey());
-        if (!update && active.size()>=MAX_ACTIVE) { String oldest=active.keySet().iterator().next(); active.remove(oldest); alerting.remove(oldest); }
+        if (!update && active.size()>=MAX_ACTIVE) forget(active.keySet().iterator().next());
         active.put(sbn.getKey(),new Entry(sbn,session+"-"+(++generation),importance));
         if (live && (transientNotice(sbn) || alerts(sbn,rank,ranked,importance,update))) alerting.add(sbn.getKey());
+        if (live && sounds(sbn,rank,ranked,importance,update)) sounding.add(sbn.getKey());
     }
+    private void forget(String key) { active.remove(key); alerting.remove(key); sounding.remove(key); }
     /** A notice from the system server that shows once as a banner and never stays in the list. */
     private static boolean transientNotice(StatusBarNotification sbn) {
         return "android".equals(sbn.getPackageName()) && sbn.getNotification().extras.getBoolean(TRANSIENT);
@@ -124,6 +140,27 @@ public final class NotificationBridge extends NotificationListenerService implem
         if (importance<NotificationManager.IMPORTANCE_HIGH || n.isGroupSummary() || n.suppressAlertingDueToGrouping()) return false;
         if (update && (n.flags & Notification.FLAG_ONLY_ALERT_ONCE)!=0) return false;
         return !ranked || ((rank.getSuppressedVisualEffects() & NotificationManager.Policy.SUPPRESSED_EFFECT_PEEK)==0 && rank.isTextChanged());
+    }
+    /**
+     * Whether Android would sound for this post: the app and the user decide that here, by channel,
+     * and the host plays its own notification sound for it, also in place of a channel's own.
+     * Android plays none: it leaves that to the player SystemUI registers, and this one has none.
+     */
+    private boolean sounds(StatusBarNotification sbn, Ranking rank, boolean ranked, int importance, boolean update) {
+        Notification n=sbn.getNotification();
+        if (!ranked || importance<NotificationManager.IMPORTANCE_DEFAULT || !rank.matchesInterruptionFilter()) return false;
+        if (n.isSilent() || n.suppressAlertingDueToGrouping() || (update && (n.flags & Notification.FLAG_ONLY_ALERT_ONCE)!=0)) return false;
+        NotificationChannel channel=rank.getChannel();
+        Uri sound=channel==null?null:channel.getSound();
+        if (sound==null || Uri.EMPTY.equals(sound)) return false;
+        if (System.currentTimeMillis()-started<CATCHING_UP && !fresh(n)) return false;
+        int mode=context.getSystemService(AudioManager.class).getMode();
+        return mode!=AudioManager.MODE_IN_CALL && mode!=AudioManager.MODE_IN_COMMUNICATION;
+    }
+    /** While apps catch up only this sounds, about as in Android: a message or a reminder from after the start. */
+    private boolean fresh(Notification n) {
+        return n.when>started && (Notification.CATEGORY_MESSAGE.equals(n.category)
+                || Notification.CATEGORY_REMINDER.equals(n.category) || Notification.CATEGORY_EVENT.equals(n.category));
     }
     private void connect() {
         com.android.droidloom.runtime.CpuPlacement.background();
@@ -170,12 +207,13 @@ public final class NotificationBridge extends NotificationListenerService implem
         try {
             while(!stopped && connected) {
                 ArrayList<Entry> entries;
-                HashSet<String> alerts;
+                HashSet<String> alerts, sounds;
                 synchronized(lock) {
                     while(!stopped && connected && (!dirty || !listening)) lock.wait();
                     if(stopped || !connected) return;
                     entries=new ArrayList<>(active.values()); dirty=false;
                     alerts=new HashSet<>(alerting); alerting.clear();
+                    sounds=new HashSet<>(sounding); sounding.clear();
                 }
                 // Removed from the host like a dismissed one; back as a new post
                 // when the player goes.
@@ -196,7 +234,7 @@ public final class NotificationBridge extends NotificationListenerService implem
                         next.put(key,entry.version); continue;
                     }
                     try {
-                        send(out,new JSONObject().put("type","post").put("notification",encode(entry,alerts.contains(key))));
+                        send(out,new JSONObject().put("type","post").put("notification",encode(entry,alerts.contains(key),sounds.contains(key))));
                         next.put(key,entry.version);
                     } catch(org.json.JSONException | android.content.pm.PackageManager.NameNotFoundException e) {
                         // Preserve the acknowledged version so a later event retries this entry.
@@ -209,7 +247,7 @@ public final class NotificationBridge extends NotificationListenerService implem
             }
         } catch(Exception e) { closeSocket(current); }
     }
-    private JSONObject encode(Entry entry, boolean alert) throws Exception {
+    private JSONObject encode(Entry entry, boolean alert, boolean sound) throws Exception {
         StatusBarNotification sbn=entry.sbn; Notification n=sbn.getNotification(); Bundle extras=n.extras;
         String title=text(extras.getCharSequence(Notification.EXTRA_TITLE),2048);
         CharSequence big=extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
@@ -238,7 +276,7 @@ public final class NotificationBridge extends NotificationListenerService implem
                 // desktop event that must remain visible until explicitly dismissed.
                 .put("urgency",entry.importance<=NotificationManager.IMPORTANCE_LOW?0:1)
                 .put("ongoing",sbn.isOngoing()).put("clearable",sbn.isClearable())
-                .put("alert",alert)
+                .put("alert",alert).put("sound",sound)
                 .put("transient",transientNotice(sbn))
                 // Ungrouped notifications get a unique group key; the host groups those by app.
                 .put("group",sbn.isGroup()?text(sbn.getGroupKey(),512):"")
@@ -309,7 +347,29 @@ public final class NotificationBridge extends NotificationListenerService implem
         int end=max; if(Character.isHighSurrogate(value.charAt(end-1))) end--;
         return value.substring(0,end);
     }
+    /** What the host's settings say about notifications. Android alone knows what a sound or a vibration is for. */
+    private void follow(JSONObject policy) {
+        quiet=policy.optBoolean("do_not_disturb"); hush();
+        silence(policy.optBoolean("silent"));
+        vibration.set((float)Math.max(0,Math.min(1,policy.optDouble("vibration",1))));
+    }
+    /** Under the host's Do not disturb no notification sounds or vibrates. Calls still ring, and Android's own Do not disturb stays as it is. */
+    private void hush() { requestListenerHints(quiet?HINT_HOST_DISABLE_NOTIFICATION_EFFECTS:0); }
+    /**
+     * The host's silent mode is Android's own vibrate mode: calls and notifications vibrate, those
+     * without a vibration of their own too, and apps that ring by themselves see it. Android keeps
+     * the mode over a restart, so that the host set it is kept too: only that is undone.
+     */
+    private void silence(boolean silent) {
+        SharedPreferences kept=context.getSharedPreferences("droidloom-notifications",Context.MODE_PRIVATE);
+        AudioManager audio=context.getSystemService(AudioManager.class);
+        boolean normal=audio.getRingerModeInternal()==AudioManager.RINGER_MODE_NORMAL;
+        if(silent?!normal:!kept.getBoolean(HOST_SILENT,false)) return;
+        kept.edit().putBoolean(HOST_SILENT,silent).apply();
+        audio.setRingerModeInternal(silent?AudioManager.RINGER_MODE_VIBRATE:AudioManager.RINGER_MODE_NORMAL);
+    }
     private void command(JSONObject message) {
+        if("policy".equals(message.optString("type"))) { follow(message); return; }
         try {
             Entry entry;
             synchronized(lock) { entry=active.get(message.getString("key")); }
@@ -351,5 +411,5 @@ public final class NotificationBridge extends NotificationListenerService implem
     }
     private void disconnect() { connected=false; HostChannel current=socket; if(current!=null) closeSocket(current); synchronized(lock) { lock.notifyAll(); } }
     @Override public void close() { stopped=true; disconnect(); try { unregisterAsSystemService(); } catch(Exception ignored) { } }
-    public void dump(PrintWriter out) { synchronized(lock) { out.println("DROIDLOOM_NOTIFICATIONS_ABI=3; notificationsListening="+listening+" notificationsConnected="+connected+" activeNotifications="+active.size()); } }
+    public void dump(PrintWriter out) { synchronized(lock) { out.println("DROIDLOOM_NOTIFICATIONS_ABI=3; notificationsListening="+listening+" notificationsConnected="+connected+" activeNotifications="+active.size()+" hostDoNotDisturb="+quiet+" hostSilent="+context.getSharedPreferences("droidloom-notifications",Context.MODE_PRIVATE).getBoolean(HOST_SILENT,false)+" hostVibration="+vibration.share()); } }
 }

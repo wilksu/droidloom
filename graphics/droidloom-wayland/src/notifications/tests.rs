@@ -92,6 +92,7 @@ fn note(version: &str) -> Note {
         clearable: true,
         icon: "7f".repeat(48 * 48 * 4),
         alert: true,
+        sound: true,
         transient: false,
         group: String::new(),
         summary: false,
@@ -184,12 +185,21 @@ fn dbus_and_android_socket_lifecycle() {
             .unwrap();
         let state = dir.path().join("state");
         let grants = HostGrants::default();
+        // Denial's settings, replaced in one piece as Denial does.
+        let settings = |text: &str| {
+            let folder = dir.path().join("denial");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("next"), text).unwrap();
+            fs::rename(folder.join("next"), folder.join("settings.json")).unwrap();
+        };
+        settings(r#"{"notifications":{"doNotDisturb":true}}"#);
         let bridge = serve(
             &listener,
             &state,
             conn,
             || unsafe { libc::getuid() },
             &grants,
+            HostPolicy::new(Some(dir.path().into())),
         );
         let checks = async {
             let socket = Async::<UnixStream>::connect(&path).await.unwrap();
@@ -198,6 +208,13 @@ fn dbus_and_android_socket_lifecycle() {
                 reply(&socket).await,
                 serde_json::json!({"type":"hello","abi":3})
             );
+            let policy = |do_not_disturb: bool, silent: bool, vibration: f64| serde_json::json!({"type":"policy","do_not_disturb":do_not_disturb,"silent":silent,"vibration":vibration});
+            assert_eq!(reply(&socket).await, policy(true, false, 1.0));
+            // Another setting is nothing to Android: the next frame is the change after it.
+            settings(r#"{"notifications":{"doNotDisturb":true},"osk":{"split":false}}"#);
+            async_io::Timer::after(Duration::from_millis(50)).await;
+            settings(r#"{"sound":{"notificationVibration":0.4,"silent":true}}"#);
+            assert_eq!(reply(&socket).await, policy(false, true, 0.4));
             snapshot(&socket, &[note("v1")]).await;
             match timeout(rx.recv()).await.unwrap() {
                 Observed::Posted(100, 0, body, actions, hints, expire_timeout) => {
@@ -226,6 +243,8 @@ fn dbus_and_android_socket_lifecycle() {
                 Observed::Posted(100, 100, _, _, hints, _) => {
                     // A live post carries Android's own heads-up decision.
                     assert!(bool::try_from(hints.get("x-denial-alert").unwrap()).unwrap());
+                    // The host is silent: Android vibrates in place of the sound.
+                    assert!(!sounds(&hints));
                     assert_eq!(
                         i64::try_from(hints.get("x-denial-time").unwrap()).unwrap(),
                         1_700_000_000_000
@@ -311,6 +330,7 @@ fn dbus_and_android_socket_lifecycle() {
                 reply(&socket).await,
                 serde_json::json!({"type":"hello","abi":3})
             );
+            assert_eq!(reply(&socket).await, policy(false, true, 0.4));
             snapshot(&socket, &[note("v4")]).await;
             quiet(&rx).await;
             frame(
@@ -564,6 +584,30 @@ fn launcher_activity_names_the_droidloom_desktop_entry_and_groups_cross() {
     assert!(hints.contains_key("image-data"));
     assert!(hints.contains_key("x-denial-messages"));
     assert!(!bool::try_from(hints.get("x-denial-clearable").unwrap()).unwrap());
+}
+/// Whether `hints` ask the host for a sound, in both ways it is told.
+fn sounds<V>(hints: &HashMap<impl std::borrow::Borrow<str> + Eq + std::hash::Hash, V>) -> bool
+where
+    for<'a> bool: TryFrom<&'a V>,
+{
+    let hint = |name| hints.get(name).and_then(|value| bool::try_from(value).ok());
+    let sound = hint("x-denial-sound").unwrap();
+    assert_eq!(hint("suppress-sound"), Some(!sound));
+    sound
+}
+#[test]
+fn the_host_sounds_for_what_android_would_sound_for() {
+    let mut n = note("v1");
+    assert!(sounds(&notify_hints(&n, false).1));
+    // Not again for what Android already showed.
+    assert!(!sounds(&notify_hints(&n, true).1));
+    // A banner is another matter.
+    n.sound = false;
+    assert!(n.alert && !sounds(&notify_hints(&n, false).1));
+    // Older SystemUI builds do not say.
+    let mut old = serde_json::to_value(note("v1")).unwrap();
+    old.as_object_mut().unwrap().remove("sound");
+    assert!(!serde_json::from_value::<Note>(old).unwrap().sound);
 }
 #[test]
 fn transient_notices_reach_the_host_as_transient() {

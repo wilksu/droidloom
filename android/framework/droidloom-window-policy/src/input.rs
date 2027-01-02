@@ -1,7 +1,7 @@
 //! Routed input state, independent of JNI, Binder and Android event objects.
 
 use crate::input_keys::android_keycode;
-use droidloom_input_protocol::{stylus, Payload, Sample};
+use droidloom_input_protocol::{stylus, Payload, Sample, LOCK_CAPS, LOCK_NUM};
 use std::collections::{BTreeMap, BTreeSet};
 
 const FLAG_CANCELED: i32 = 0x20;
@@ -28,6 +28,10 @@ pub const BUTTON_STYLUS_SECONDARY: i32 = 0x40;
 /// `AMOTION_EVENT_TOOL_TYPE_STYLUS` and `_ERASER`.
 pub const TOOL_TYPE_STYLUS: i32 = 2;
 pub const TOOL_TYPE_ERASER: i32 = 4;
+/// `AMETA_CAPS_LOCK_ON`, `_NUM_LOCK_ON` and `_SCROLL_LOCK_ON`.
+const META_CAPS_LOCK: i32 = 0x10_0000;
+const META_NUM_LOCK: i32 = 0x20_0000;
+const META_SCROLL_LOCK: i32 = 0x40_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Target {
@@ -158,7 +162,10 @@ pub struct Engine {
     targets: BTreeMap<i32, Target>,
     gestures: BTreeMap<i32, Gesture>,
     keys: BTreeMap<(i32, u32), Key>,
-    locks: BTreeMap<i32, i32>,
+    /// Lock bits of the meta state. Caps Lock and Num Lock are the host's, as
+    /// the last key carried them; Scroll Lock toggles here, since a Wayland
+    /// keyboard has no state for it.
+    locks: i32,
     // Android resolves injected touchscreen input to one device per display,
     // not one device per task. Keep the first task's ownership until release;
     // contacts begun on another task must never become a new DOWN mid-contact.
@@ -250,8 +257,21 @@ impl Engine {
                 y,
                 vertical,
                 horizontal,
-            } => Self::scroll(sample, target, x, y, vertical, horizontal),
-            Payload::Key { repeat, serial } => self.key(sample, repeat, serial)?,
+            } => self.scroll(sample, target, x, y, vertical, horizontal),
+            Payload::Key {
+                repeat,
+                locks,
+                serial,
+            } => {
+                // Like Android's own reader, ignore a key that is not down: it
+                // was pressed in another window, or cancelled when this one
+                // lost the keyboard.
+                let down = sample.action == 0 && repeat == 0;
+                if !down && !self.keys.contains_key(&(sample.task, sample.code)) {
+                    return Ok(Vec::new());
+                }
+                self.key(sample, repeat, locks, serial)?
+            }
             Payload::Stylus { .. } => unreachable!("handled above"),
         };
         Ok(vec![RoutedEvent {
@@ -547,8 +567,10 @@ impl Engine {
     }
 
     /// A mouse scroll is one event with no contact: nothing to hold or cancel.
+    /// It carries the held modifier keys, as Android's own mouse does.
     #[allow(clippy::cast_precision_loss)] // Native MotionEvent coordinates are f32.
     fn scroll(
+        &self,
         sample: Sample,
         target: Target,
         x: f32,
@@ -565,6 +587,7 @@ impl Engine {
             event_time: sample.timestamp,
             vertical_scroll: vertical,
             horizontal_scroll: horizontal,
+            meta: self.meta(sample.task),
             ..Event::default()
         };
         event.pointers[0] = Pointer {
@@ -604,35 +627,39 @@ impl Engine {
         event
     }
 
-    fn key(&mut self, sample: Sample, repeat: u16, serial: u64) -> Result<Event, &'static str> {
-        let code = android_keycode(sample.code).ok_or("unsupported evdev key")?;
+    fn key(
+        &mut self,
+        sample: Sample,
+        repeat: u16,
+        locks: u16,
+        serial: u64,
+    ) -> Result<Event, &'static str> {
+        let code = android_keycode(sample.code);
         let identity = (sample.task, sample.code);
         let previous = self.keys.get(&identity).copied();
         let pressed = sample.action == 0;
         if pressed && repeat == 0 && previous.is_some() {
             return Err("duplicate key down");
         }
-        if (!pressed || repeat != 0) && previous.is_none() {
-            return Err("key has no down");
-        }
         let key = Key {
             down_time: previous.map_or(sample.timestamp, |key| key.down_time),
             last_time: previous.map_or(sample.timestamp, |key| sample.timestamp.max(key.last_time)),
             code,
         };
+        self.locks &= META_SCROLL_LOCK;
+        if locks & LOCK_CAPS != 0 {
+            self.locks |= META_CAPS_LOCK;
+        }
+        if locks & LOCK_NUM != 0 {
+            self.locks |= META_NUM_LOCK;
+        }
         if pressed {
             self.keys.insert(identity, key);
-            if repeat == 0 {
-                let bit = match code {
-                    115 => 0x10_0000,
-                    143 => 0x20_0000,
-                    116 => 0x40_0000,
-                    _ => 0,
-                };
-                *self.locks.entry(sample.task).or_default() ^= bit;
-            }
         } else {
             self.keys.remove(&identity);
+            if code == 116 {
+                self.locks ^= META_SCROLL_LOCK;
+            }
         }
         Ok(Event {
             kind: KIND_KEY,
@@ -651,7 +678,7 @@ impl Engine {
     }
 
     fn meta(&self, task: i32) -> i32 {
-        let mut meta = self.locks.get(&task).copied().unwrap_or(0);
+        let mut meta = self.locks;
         for ((owner, _), key) in &self.keys {
             if *owner != task {
                 continue;
@@ -665,6 +692,7 @@ impl Engine {
                 114 => 0x5000,
                 117 => 0x3_0000,
                 118 => 0x5_0000,
+                119 => 0x8,
                 _ => 0,
             };
         }
@@ -690,10 +718,28 @@ impl Engine {
             Self::stylus_end(target, &mut view, now, true, &mut cancelled);
             self.stylus = None;
         }
+        self.cancel_keys(target, now, &mut cancelled);
+        cancelled
+    }
+
+    /// Cancel the keys of every task but the one that has the host's keyboard:
+    /// their releases go to another window, and a modifier left held would
+    /// change every later key and scroll.
+    pub fn focus_keyboard(&mut self, focused: Option<i32>, now: u64) -> Vec<RoutedEvent> {
+        let mut cancelled = Vec::new();
+        for (task, target) in self.targets.clone() {
+            if Some(task) != focused {
+                self.cancel_keys(target, now, &mut cancelled);
+            }
+        }
+        cancelled
+    }
+
+    fn cancel_keys(&mut self, target: Target, now: u64, cancelled: &mut Vec<RoutedEvent>) {
         let keys: Vec<_> = self
             .keys
             .keys()
-            .filter(|(owner, _)| *owner == task)
+            .filter(|(owner, _)| *owner == target.task)
             .copied()
             .collect();
         for identity in keys {
@@ -707,7 +753,7 @@ impl Engine {
                     key_code: key.code,
                     scan_code: i32::try_from(identity.1).unwrap(),
                     flags: 0x68,
-                    meta: self.meta(task),
+                    meta: self.meta(target.task),
                     down_time: key.down_time,
                     event_time: now.max(key.last_time),
                     ..Event::default()
@@ -715,8 +761,6 @@ impl Engine {
                 stylus: None,
             });
         }
-        self.locks.remove(&task);
-        cancelled
     }
 }
 
@@ -750,7 +794,11 @@ mod tests {
     }
     fn key(scan: u32, action: u8, repeat: u16) -> Sample {
         Sample {
-            payload: Payload::Key { repeat, serial: 55 },
+            payload: Payload::Key {
+                repeat,
+                locks: 0,
+                serial: 55,
+            },
             code: scan,
             action,
             ..touch(0, 0)
@@ -980,6 +1028,44 @@ mod tests {
     }
 
     #[test]
+    fn a_scroll_carries_held_modifiers_until_the_keyboard_leaves_the_task() {
+        let mut engine = Engine::default();
+        engine.publish(target(), 1);
+        let scroll = |engine: &mut Engine| {
+            let sample = Sample {
+                payload: Payload::Scroll {
+                    x: 0.0,
+                    y: 0.0,
+                    vertical: 1.0,
+                    horizontal: 0.0,
+                },
+                ..touch(0, 0)
+            };
+            engine.process(sample).unwrap()[0].event.meta
+        };
+        assert_eq!(scroll(&mut engine), 0);
+        engine.process(key(29, 0, 0)).unwrap();
+        assert_eq!(scroll(&mut engine), 0x3000);
+        engine.process(key(29, 1, 0)).unwrap();
+        assert_eq!(scroll(&mut engine), 0);
+
+        engine.process(key(29, 0, 0)).unwrap();
+        engine.process(touch(7, 0)).unwrap();
+        assert!(engine.focus_keyboard(Some(42), 200).is_empty());
+        assert_eq!(scroll(&mut engine), 0x3000);
+        let cancelled = engine.focus_keyboard(Some(43), 200);
+        assert_eq!(cancelled.len(), 1);
+        let up = cancelled[0].event;
+        assert_eq!((up.kind, up.action, up.scan_code), (KIND_KEY, 1, 29));
+        assert_eq!(up.flags & FLAG_CANCELED, FLAG_CANCELED);
+        assert_eq!(scroll(&mut engine), 0);
+        // Its release may still come, once the window has the keyboard again,
+        // and must not disturb the finger that is down.
+        assert!(engine.process(key(29, 1, 0)).unwrap().is_empty());
+        assert_eq!(engine.process(touch(7, 2)).unwrap()[0].event.action, 1);
+    }
+
+    #[test]
     fn multi_touch_indices_and_bounds_follow_the_same_live_task() {
         let mut engine = Engine::default();
         engine.publish(target(), 1);
@@ -1077,13 +1163,77 @@ mod tests {
             .event;
         assert_eq!(other.meta, 0);
         assert_eq!(engine.reset(200).len(), 2);
-        assert!(engine.process(key(54, 1, 0)).is_err());
+        assert!(engine.process(key(54, 1, 0)).unwrap().is_empty());
+    }
+    #[test]
+    fn every_key_a_host_can_send_reaches_the_app() {
+        let mut engine = Engine::default();
+        engine.publish(target(), 1);
+        for scan in 0..=droidloom_input_protocol::MAX_EVDEV_KEYCODE {
+            for action in [0, 1] {
+                let event = engine.process(key(scan, action, 0)).unwrap()[0].event;
+                assert_eq!(u32::try_from(event.scan_code), Ok(scan));
+            }
+        }
+        // KEY_WLAN means nothing to Android, whose reader sends it unnamed.
+        let unnamed = engine.process(key(238, 0, 0)).unwrap()[0].event;
+        assert_eq!((unnamed.key_code, unnamed.scan_code), (0, 238));
+        let pad = [
+            (55, 155), // *
+            (69, 143), // Num Lock
+            (71, 151), // 7
+            (72, 152),
+            (73, 153),
+            (74, 156), // -
+            (75, 148), // 4
+            (76, 149),
+            (77, 150),
+            (78, 157), // +
+            (79, 145), // 1
+            (80, 146),
+            (81, 147),
+            (82, 144), // 0
+            (83, 158), // .
+            (96, 160), // Enter
+            (98, 154), // /
+        ];
+        for (scan, code) in pad {
+            assert_eq!(android_keycode(scan), code, "scan code {scan}");
+        }
+    }
+    #[test]
+    fn caps_and_num_lock_are_the_hosts_and_scroll_lock_toggles() {
+        let mut engine = Engine::default();
+        engine.publish(target(), 1);
+        let mut meta = |scan, action, locks| {
+            let sample = Sample {
+                payload: Payload::Key {
+                    repeat: 0,
+                    locks,
+                    serial: 55,
+                },
+                ..key(scan, action, 0)
+            };
+            engine.process(sample).unwrap()[0].event.meta
+        };
+        // On before the window had the keyboard: the pad types a digit.
+        assert_eq!(meta(71, 0, LOCK_NUM), META_NUM_LOCK);
+        assert_eq!(meta(71, 1, LOCK_NUM), META_NUM_LOCK);
+        // The lock key's press still has the old state, its release the new
+        // one, and the pad navigates.
+        assert_eq!(meta(69, 0, LOCK_NUM), META_NUM_LOCK);
+        assert_eq!(meta(69, 1, 0), 0);
+        assert_eq!(meta(71, 0, 0), 0);
+        assert_eq!(meta(71, 1, LOCK_CAPS), META_CAPS_LOCK);
+        assert_eq!(meta(70, 0, 0), 0);
+        assert_eq!(meta(70, 1, 0), META_SCROLL_LOCK);
+        assert_eq!(meta(30, 0, LOCK_CAPS), META_SCROLL_LOCK | META_CAPS_LOCK);
     }
     #[test]
     fn repeats_keep_down_time_and_route_trace_serial() {
         let mut engine = Engine::default();
         engine.publish(target(), 1);
-        assert!(engine.process(key(30, 0, 1)).is_err());
+        assert!(engine.process(key(30, 0, 1)).unwrap().is_empty());
         engine.process(key(30, 0, 0)).unwrap();
         let repeated = engine
             .process(Sample {

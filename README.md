@@ -94,7 +94,8 @@ is on.
   between Android and Linux apps, where the receiving app supports the format.
 - **Your notifications.** Android notifications use the desktop notification
   service. Clicks and actions open the app; dismissing one on the desktop
-  clears it in Android.
+  clears it in Android. In Denial they follow Do not disturb and Silent, and
+  Settings has the strength they vibrate at.
 - **Your files.** Android's Download, Pictures, Documents, Music and Movies
   are your Linux folders, shared automatically. Files saved on Linux appear
   in Android's gallery and file pickers.
@@ -230,6 +231,7 @@ droidloomctl install ~/Downloads/app.apk
 droidloomctl launch com.android.settings
 droidloomctl window-mode windowed --width 900 --height 1200 --package org.mozilla.firefox
 droidloomctl dpi 160
+droidloomctl dpi 140 --output DSI-1     # windows on one screen only
 droidloomctl renderer opengl            # automatic, opengl or vulkan
 droidloomctl logs com.whatsapp -n 500
 droidloomctl crashes
